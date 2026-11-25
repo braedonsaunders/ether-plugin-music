@@ -798,6 +798,10 @@ export function matchAlbumReleaseFiles(
         (cleanTitleNorm && (cleanTitleNorm === pf.cleanGuessNorm || cleanTitleNorm === pf.guessNorm))
       ) {
         titleSim = 1.0;
+      } else if (opts?.allowPartial) {
+        // A partial folder is taken on trust for the tracks it names, so a near miss is not
+        // enough: "Song (Holiday Ver.)" is not "Song (JUNGWON Ver.)", whatever their numbers say.
+        continue;
       } else {
         const simDirect = textSimilarity(tr.title, pf.parsed.titleGuess);
         const simClean = textSimilarity(cleanTitle, pf.cleanGuess);
