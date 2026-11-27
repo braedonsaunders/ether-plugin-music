@@ -27,8 +27,10 @@ const MAX_BROWSE = 500;
 const MAX_ARTISTS = 3000;
 const NOW_PLAYING_KEY = "ss:np:v1";
 const NOW_PLAYING_TTL_MS = 15 * 60 * 1000;
-const CURSOR_KEY_PREFIX = "ss:cur:v1:";
-const MAX_CURSORS = 64;
+const MAX_CURSORS = 256;
+// Each runtime has its own disposable cache. A cold runtime can still walk
+// the host's opaque keyset pages from the beginning.
+const browseCursors = new Map<string, string>();
 const GENRES_KEY = "ss:genres:v1";
 const GENRES_TTL_MS = 60 * 60 * 1000;
 
@@ -900,7 +902,7 @@ export class SubsonicAdapter {
   private pagedBrowse(q: BrowseQuery, offset: number, size: number): KindItem[] {
     size = Math.max(0, Math.min(size, MAX_BROWSE));
     if (size === 0) return [];
-    const sig = JSON.stringify([q.level, q.parentId, q.sort, q.desc, q.facets, q.query]);
+    const sig = [this.viewer, q];
     let cursor = "";
     let at = 0;
     if (offset > 0) {
@@ -910,7 +912,7 @@ export class SubsonicAdapter {
         at = offset;
       }
     }
-    // Walk from the nearest known position, at most 10 pages.
+    // Walk from the start on a cache miss, at most 10 pages.
     let walks = 0;
     while (at < offset && walks < 10) {
       const step = Math.min(MAX_BROWSE, offset - at);
@@ -929,32 +931,22 @@ export class SubsonicAdapter {
     return items;
   }
 
-  private cursorKey(): string {
-    return CURSOR_KEY_PREFIX + this.viewer;
+  private cursorAt(sig: unknown[], offset: number): string {
+    const key = JSON.stringify([sig, offset]);
+    const hit = browseCursors.get(key);
+    if (hit === undefined) return "";
+    browseCursors.delete(key);
+    browseCursors.set(key, hit);
+    return hit;
   }
 
-  private cursorAt(sig: string, offset: number): string {
-    try {
-      const raw = this.env.kv.get(this.cursorKey());
-      if (!raw) return "";
-      const list = JSON.parse(raw) as Array<[string, number, string]>;
-      const hit = list.find((e) => e[0] === sig && e[1] === offset);
-      return hit ? hit[2] : "";
-    } catch (err) {
-      rethrowHostFault(err);
-      return "";
-    }
-  }
-
-  private rememberCursor(sig: string, offset: number, cursor: string): void {
-    try {
-      const raw = this.env.kv.get(this.cursorKey());
-      let list = raw ? (JSON.parse(raw) as Array<[string, number, string]>) : [];
-      list = list.filter((e) => !(e[0] === sig && e[1] === offset));
-      list.unshift([sig, offset, cursor]);
-      this.env.kv.put(this.cursorKey(), JSON.stringify(list.slice(0, MAX_CURSORS)));
-    } catch (err) {
-      rethrowHostFault(err);
+  private rememberCursor(sig: unknown[], offset: number, cursor: string): void {
+    const key = JSON.stringify([sig, offset]);
+    browseCursors.delete(key);
+    browseCursors.set(key, cursor);
+    if (browseCursors.size > MAX_CURSORS) {
+      const oldest = browseCursors.keys().next();
+      if (!oldest.done) browseCursors.delete(oldest.value);
     }
   }
 

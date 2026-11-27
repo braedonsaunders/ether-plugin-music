@@ -201,3 +201,33 @@ test("missing parameters answer error 10", () => {
   const f = fakeHost([]);
   assert.equal(json(call(f.host, "getAlbum", {})).error.code, 10);
 });
+
+test("album list offsets work with and without a remembered cursor and never write KV", () => {
+  const albums = Array.from({ length: 8 }, (_, n) => ({ ...album, id: "al-" + (n + 20) }));
+  const f = fakeHost(albums);
+  const cursors: string[] = [];
+  f.host.browse = (q) => {
+    cursors.push(q.cursor || "");
+    const start = Number(q.cursor || 0);
+    const end = Math.min(start + (q.limit || 0), albums.length);
+    return { items: albums.slice(start, end), nextCursor: end < albums.length ? String(end) : undefined };
+  };
+  const e = env();
+  let writes = 0;
+  e.kv.put = () => { writes++; };
+  const list = (method: "getAlbumList" | "getAlbumList2", field: string, type: string, viewerID: string, offset: number) => {
+    const adapter = new SubsonicAdapter(f.host, catalog, e, { ...viewer, "X-Ether-Viewer": viewerID });
+    return json(adapter.handle("GET", "/rest/" + method, { f: "json", type, size: "2", offset: String(offset) }))[field].album.map((a: { id: string }) => a.id);
+  };
+  for (const [method, field, type] of [
+    ["getAlbumList", "albumList", "newest"],
+    ["getAlbumList2", "albumList2", "alphabeticalByName"],
+  ] as const) {
+    assert.deepEqual(list(method, field, type, "901", 0), ["al-20", "al-21"]);
+    assert.deepEqual(list(method, field, type, "901", 2), ["al-22", "al-23"]);
+    assert.deepEqual(cursors.splice(0), ["", "2"]);
+    assert.deepEqual(list(method, field, type, "902", 2), ["al-22", "al-23"]);
+    assert.deepEqual(cursors.splice(0), ["", "2"]);
+  }
+  assert.equal(writes, 0);
+});
