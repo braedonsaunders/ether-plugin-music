@@ -249,7 +249,7 @@ export interface HostEnv {
       /** Indexers still searching in the background (early-returning indexer_search). */
       pending?: Array<{ indexerId?: string; indexer?: string }>;
       /** Per-indexer outcome: answered, pending, timed_out, skipped or error. */
-      indexers?: Array<{ indexerId?: string; indexer?: string; status?: string; results?: number; ms?: number; reason?: string }>;
+      indexers?: Array<{ indexerId?: string; indexer?: string; status?: string; results?: number; ms?: number; reason?: string; error?: string }>;
     };
   };
 }

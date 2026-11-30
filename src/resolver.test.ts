@@ -26,6 +26,7 @@ import {
   matchConcertReleaseFiles,
   preScoreAlbumCandidate,
   preScoreConcertCandidate,
+  searchIncomplete,
   searchMemoKey,
 } from "./resolver.ts";
 import { buildConcertItem, getCuratedConcertById } from "./concerts.ts";
@@ -1988,7 +1989,13 @@ test("0.2.6: negative results are cached per album for 30m (empty) / 60m (unmatc
       resolve: (q) => {
         if (q.kind === "indexer_search") {
           emptySearches++;
-          return { candidates: [], indexers: [{ status: "answered" }] };
+          return {
+            candidates: [],
+            indexers: [
+              { status: "answered", results: 0 },
+              { status: "error", error: "category_unsupported" },
+            ],
+          };
         }
         return { candidates: [] };
       },
@@ -2008,6 +2015,7 @@ test("0.2.6: negative results are cached per album for 30m (empty) / 60m (unmatc
   const resolver = new AlbumResolver(env, cache, catalog, settings);
 
   const r1 = resolver.resolve({ item: trackItemFor(album, 0) });
+  assert.equal(r1.pending, undefined);
   assert.equal(r1.sources.length, 0);
   assert.ok((r1.ttlSec || 0) >= 600, `expected negative ttlSec >= 600, got ${r1.ttlSec}`);
   assert.equal(emptySearches, 1);
@@ -2201,6 +2209,17 @@ test("0.2.6: never repeats the same (album, query) within the short dedup window
   assert.equal(inflSearches, 1, "a dead in-flight attempt is searched again after the wait window");
   resolverInfl.resolve({ item: trackItemFor(album, 1) });
   assert.equal(inflSearches, 1, "and that new answer is reused, not searched again");
+});
+
+test("an indexer that cannot search audio does not keep an answered miss pending", () => {
+  const answered = { indexerId: "audio", status: "answered", results: 0 };
+  const unsupported = { indexerId: "video", status: "error", error: "category_unsupported" };
+
+  assert.equal(searchIncomplete({ indexers: [answered, unsupported] }), false);
+  assert.equal(searchIncomplete({ indexers: [unsupported] }), true);
+  assert.equal(searchIncomplete({ indexers: [answered, unsupported, { status: "skipped" }] }), true);
+  assert.equal(searchIncomplete({ indexers: [answered, unsupported, { status: "timed_out" }] }), true);
+  assert.equal(searchIncomplete({ indexers: [answered, unsupported], pending: [{ indexerId: "slow" }] }), true);
 });
 
 test("W348: indexers still searching never turn an album negative; the resolver keeps answering pending", () => {
