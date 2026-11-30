@@ -61,11 +61,11 @@ const MAX_USENET_PROBES = 5;
 const MAX_USENET_CHECKS_PER_ALBUM = 4;
 
 export function albumCacheKey(albumId: string): string {
-  return `alb_rel_v6:${albumId}`;
+  return `alb_rel_v7:${albumId}`;
 }
 
 function recordingPlanKey(isrc: string): string {
-  return `rec_plan_v1:${isrc}`;
+  return `rec_plan_v2:${isrc}`;
 }
 
 /** At most this many other releases of a song are searched for it. */
@@ -118,20 +118,20 @@ export function pickRecordingReleases(releases: MBRecordingRelease[], ownAlbumTi
 }
 
 function albumStageKey(albumId: string): string {
-  return `alb_stage_v6:${albumId}`;
+  return `alb_stage_v7:${albumId}`;
 }
 
 export function concertCacheKey(concertId: string): string {
-  return `concert_rel_v2:${concertId}`;
+  return `concert_rel_v3:${concertId}`;
 }
 
 function concertStageKey(concertId: string): string {
-  return `concert_stage_v2:${concertId}`;
+  return `concert_stage_v3:${concertId}`;
 }
 
 export function searchMemoKey(entityId: string, query: string): string {
   const norm = normalizeText(query).slice(0, 96) || query.trim().toLowerCase().slice(0, 96);
-  return `sq_v1:${entityId}:${norm}`;
+  return `sq_v2:${entityId}:${norm}`;
 }
 
 interface SearchQueryMemo {
@@ -139,8 +139,7 @@ interface SearchQueryMemo {
   at: number;
   rawCount: number;
   candidates?: SourceCandidate[];
-  errored?: boolean;
-  /** Some indexers were still running, timed out or failed: the answer may grow. */
+  /** An indexer did not answer: the result may grow. */
   incomplete?: boolean;
 }
 
@@ -149,12 +148,12 @@ const MAX_INCONCLUSIVE_SEARCHES = 8;
 const INCONCLUSIVE_WINDOW_MS = 3 * 60 * 1000;
 /** An answer some indexers did not finish is reused only briefly. */
 const INCOMPLETE_MEMO_TTL_MS = 30 * 1000;
+const UNCONFIRMED_NEGATIVE_GRACE_MS = 2 * 60 * 1000;
 
-/** Whether an indexer_search answer is final: every indexer answered or was skipped. */
-export function searchIncomplete(res: { pending?: unknown[]; indexers?: Array<{ status?: string }> } | null | undefined): boolean {
-  if (!res) return true;
-  if (Array.isArray(res.pending) && res.pending.length > 0) return true;
-  return (res.indexers || []).some((s) => s.status === "pending" || s.status === "timed_out" || s.status === "error");
+/** A miss requires an explicit answer from every indexer. Ether reports cache-only skips here. */
+export function searchIncomplete(res: { done?: boolean; pending?: unknown[]; indexers?: Array<{ status?: string }> } | null | undefined): boolean {
+  return !res?.indexers?.length || res.done === false || Boolean(res.pending?.length) ||
+    res.indexers.some((s) => s.status !== "answered");
 }
 
 function compactCandidateForMemo(c: SourceCandidate): SourceCandidate {
@@ -217,7 +216,7 @@ interface ConcertResolveStage {
   usenetCheckDisabled?: boolean;
   /** release_files of the candidate at nextIdx whose usenet_check was deferred to this slice. */
   listed?: ListedCandidate;
-  /** The search behind this stage had indexers still running, timed out or failed. */
+  /** The search or file verification did not run to completion. */
   searchIncomplete?: boolean;
 }
 
@@ -234,7 +233,7 @@ interface ResolveStage {
   usenetCheckDisabled?: boolean;
   /** release_files of the candidate at nextIdx whose usenet_check was deferred to this slice. */
   listed?: ListedCandidate;
-  /** The search behind this stage had indexers still running, timed out or failed. */
+  /** The search or file verification did not run to completion. */
   searchIncomplete?: boolean;
 }
 
@@ -1189,7 +1188,7 @@ export class AlbumResolver {
       (Array.isArray(req.client?.exclude) ? req.client!.exclude : []).map((s) => String(s))
     );
 
-    const cached = this.cache.get<CachedAlbumResolution>(albumCacheKey(albumId));
+    const cached = this.cachedAlbum(albumId);
     if (cached) {
       if (cached.negative) {
         return this.resolveRecording(item, excluded, this.negativeResponseTtlSec(cached));
@@ -1201,6 +1200,7 @@ export class AlbumResolver {
       // If every cached release was excluded on failover, invalidate & re-resolve.
       if (excluded.size > 0) {
         this.cache.delete(albumCacheKey(albumId));
+        this.cache.delete(`alb_rel_v6:${albumId}`);
         this.cache.delete(albumStageKey(albumId));
       } else {
         // The album was found but not this song on it: look for the song on its other releases.
@@ -1239,13 +1239,14 @@ export class AlbumResolver {
     if (!recording) return { sources: [], ttlSec: emptyTtlSec };
     const isrc = recording.slice("isrc:".length);
     const recId = `rec-${isrc}`;
-    const done = this.cache.get<CachedAlbumResolution>(albumCacheKey(recId));
+    const done = this.cachedAlbum(recId);
     if (done) {
       if (done.negative) return { sources: [], ttlSec: Math.min(emptyTtlSec, this.negativeResponseTtlSec(done)) };
       const sources = this.buildTrackSources(item, releasesForItem(done.releases, item.id), excluded);
       if (sources.length > 0) return { sources, ttlSec: 3600 };
       if (excluded.size === 0) return { sources: [], ttlSec: emptyTtlSec };
       this.cache.delete(albumCacheKey(recId));
+      this.cache.delete(`alb_rel_v6:${recId}`);
     }
     let plan = this.cache.get<RecordingPlan>(recordingPlanKey(isrc));
     if (!plan) {
@@ -1253,7 +1254,6 @@ export class AlbumResolver {
       if (looked.status === "busy") return { pending: true, retryInMs: 1200, sources: [] };
       const candidates = looked.status === "ok" ? pickRecordingReleases(looked.releases, String(hints.albumTitle || "")) : [];
       if (candidates.length === 0) {
-        this.rememberRecordingMiss(recId);
         return { sources: [], ttlSec: emptyTtlSec };
       }
       plan = { candidates, idx: 0 };
@@ -1275,6 +1275,7 @@ export class AlbumResolver {
       const sources = this.buildTrackSources(item, releasesForItem(fresh.releases, item.id), excluded);
       if (sources.length > 0) return { sources, ttlSec: 3600 };
     }
+    if (!fresh?.negative) return { sources: [], ttlSec: 30 };
     plan.idx++;
     if (plan.idx >= plan.candidates.length) {
       this.cache.delete(recordingPlanKey(isrc));
@@ -1287,7 +1288,7 @@ export class AlbumResolver {
 
   private rememberRecordingMiss(recId: string): void {
     const now = this.env.now();
-    const record: CachedAlbumResolution = { albumId: recId, resolvedAt: now, expiresAt: now + NEGATIVE_UNMATCHED_CACHE_TTL_MS, releases: [], negative: true };
+    const record: CachedAlbumResolution = { albumId: recId, resolvedAt: now, expiresAt: now + NEGATIVE_UNMATCHED_CACHE_TTL_MS, releases: [], negative: true, completedSearch: true };
     this.cache.set(albumCacheKey(recId), record, NEGATIVE_UNMATCHED_CACHE_TTL_MS);
   }
 
@@ -1345,7 +1346,7 @@ export class AlbumResolver {
       (Array.isArray(req.client?.exclude) ? req.client!.exclude : []).map((s) => String(s))
     );
 
-    const existing = this.cache.get<CachedAlbumResolution>(albumCacheKey(albumId));
+    const existing = this.cachedAlbum(albumId);
     if (existing && (existing.negative || excluded.size === 0)) {
       return { done: true, albumId, verifiedCount: existing.releases.length };
     }
@@ -1353,6 +1354,20 @@ export class AlbumResolver {
     // Never run usenet_check during background/scheduled jobs (Ether enforces on-demand only).
     const step = this.stepResolveAlbum(albumId, item, excluded, 60_000, false);
     return { done: step.done, albumId, verifiedCount: step.verifiedCount };
+  }
+
+  private cachedAlbum(albumId: string): CachedAlbumResolution | null {
+    const current = this.cache.get<CachedAlbumResolution>(albumCacheKey(albumId));
+    if (current && this.canReuseResolution(current)) return current;
+    const legacy = this.cache.get<CachedAlbumResolution>(`alb_rel_v6:${albumId}`);
+    return legacy && !legacy.negative && legacy.releases.length > 0 ? legacy : null;
+  }
+
+  private canReuseResolution(cached: { negative?: boolean; completedSearch?: boolean; resolvedAt: number }): boolean {
+    // Released hosts do not include the caller's purpose in the resolve payload.
+    // Treat a fresh negative without search provenance as an advisory miss.
+    return !cached.negative || Boolean(cached.completedSearch) ||
+      this.env.now() - cached.resolvedAt >= UNCONFIRMED_NEGATIVE_GRACE_MS;
   }
 
   private negativeResponseTtlSec(cached: { expiresAt: number }): number {
@@ -1371,34 +1386,28 @@ export class AlbumResolver {
   ): {
     candidates: SourceCandidate[];
     rawCount: number;
-    fromCache: boolean;
     errored: boolean;
     deferredInFlight: boolean;
-    elapsedMs: number;
     incomplete: boolean;
   } {
-    const memoKey = searchMemoKey(entityId, query);
+    const memoKey = searchMemoKey(entityId, query) + (interactive ? "" : ":job");
     const memo = this.cache.get<SearchQueryMemo>(memoKey, { fresh: true });
     if (memo) {
       if (memo.status === "done") {
         return {
           candidates: (memo.candidates || []).map((c) => ({ ...c })),
           rawCount: memo.rawCount,
-          fromCache: true,
-          errored: Boolean(memo.errored),
+          errored: false,
           deferredInFlight: false,
-          elapsedMs: 0,
-          incomplete: Boolean(memo.incomplete || memo.errored),
+          incomplete: Boolean(memo.incomplete),
         };
       }
       if (this.env.now() - memo.at < SEARCH_INFLIGHT_WAIT_MS) {
         return {
           candidates: [],
           rawCount: 0,
-          fromCache: true,
           errored: false,
           deferredInFlight: true,
-          elapsedMs: 0,
           incomplete: true,
         };
       }
@@ -1424,13 +1433,11 @@ export class AlbumResolver {
         timeoutMs,
       });
       const list = Array.isArray(res?.candidates) ? res.candidates : [];
-      const elapsedMs = Math.max(0, this.env.now() - reqAt);
       const incomplete = searchIncomplete(res);
-      if (incomplete && list.length === 0) {
-        // Indexers still running (or cut off) and nothing yet: not an answer. Keep it marked in
-        // flight so concurrent tracks wait, and search again after the wait window.
-        this.cache.set<SearchQueryMemo>(memoKey, { status: "inflight", at: this.env.now(), rawCount: 0 }, SEARCH_DEDUP_WINDOW_MS);
-        return { candidates: [], rawCount: 0, fromCache: false, errored: false, deferredInFlight: false, elapsedMs, incomplete: true };
+      if (res?.indexers?.some((s) => s.status === "skipped") || ((!interactive || incomplete) && list.length === 0)) {
+        // A completed host call with skipped or missing answers must not hold up the next Play.
+        this.cache.delete(memoKey);
+        return { candidates: list, rawCount: list.length, errored: false, deferredInFlight: false, incomplete: true };
       }
       const ordered = prioritize ? prioritize(list) : list;
       const compacted = ordered.slice(0, SEARCH_MEMO_MAX_CANDIDATES).map(compactCandidateForMemo);
@@ -1442,26 +1449,19 @@ export class AlbumResolver {
       return {
         candidates: list,
         rawCount: list.length,
-        fromCache: false,
         errored: false,
         deferredInFlight: false,
-        elapsedMs,
         incomplete,
       };
     } catch (err) {
       rethrowHostFault(err);
-      const elapsedMs = Math.max(0, this.env.now() - reqAt);
-      // A failed search says nothing about the album: keep it in flight for the wait window
-      // (concurrent tracks wait), then search again.
-      this.cache.set<SearchQueryMemo>(memoKey, { status: "inflight", at: this.env.now(), rawCount: 0 }, SEARCH_DEDUP_WINDOW_MS);
+      this.cache.delete(memoKey);
       this.env.log("debug", `indexer_search failed ${entityId} "${query}": ${String(err).slice(0, 120)}`);
       return {
         candidates: [],
         rawCount: 0,
-        fromCache: false,
         errored: true,
         deferredInFlight: false,
-        elapsedMs,
         incomplete: true,
       };
     }
@@ -1501,7 +1501,7 @@ export class AlbumResolver {
       const album = this.loadAlbumForResolve(albumId, item);
       if (!album) {
         this.env.log("warn", `resolve-album: could not load metadata for ${albumId}`);
-        return { done: true, verifiedCount: 0 };
+        return { done: true, verifiedCount: 0, inconclusive: true };
       }
 
       this.env.log(
@@ -1526,7 +1526,7 @@ export class AlbumResolver {
         debridFallbacks: [],
         excludedSig,
         rawCandidateCount: searched.rawCount,
-        searchIncomplete: searched.incomplete || undefined,
+        searchIncomplete: searched.incomplete || !allowUsenetCheck || undefined,
         usenetChecksUsed: 0,
         usenetCheckDisabled: false,
       };
@@ -1608,12 +1608,12 @@ export class AlbumResolver {
   }
 
   /**
-   * A search whose indexers had not all answered (still running, timed out or failed) gave no
+   * A search whose indexers had not all answered gave no
    * verdict. Ask again shortly while the budget lasts; after that answer nothing for now, still
    * without remembering a negative, so the next play searches afresh.
    */
   private inconclusive(entityId: string): { done: boolean; verifiedCount: number; retryInMs?: number; inconclusive?: boolean } {
-    const key = `search_retry:${entityId}`;
+    const key = `search_retry_v2:${entityId}`;
     const tries = (this.cache.get<number>(key) || 0) + 1;
     this.cache.set(key, tries, INCONCLUSIVE_WINDOW_MS);
     if (tries <= MAX_INCONCLUSIVE_SEARCHES) {
@@ -1651,6 +1651,7 @@ export class AlbumResolver {
       expiresAt: now + ttlMs,
       releases: finalReleases,
       negative: finalReleases.length === 0,
+      completedSearch: finalReleases.length === 0 || undefined,
     };
     this.cache.set(albumCacheKey(albumId), record, ttlMs);
     this.cache.delete(albumStageKey(albumId));
@@ -1771,7 +1772,10 @@ export class AlbumResolver {
       }
       const elapsed = this.env.now() - startMs;
       if (qi > 0 && interactive) {
-        if (elapsed >= 1400) break;
+        if (elapsed >= 1400) {
+          incomplete = true;
+          break;
+        }
       }
       const timeoutMs = interactive
         ? (qi === 0 ? 2500 : Math.max(800, Math.min(1800, 3200 - elapsed)))
@@ -1788,6 +1792,7 @@ export class AlbumResolver {
         if (rawCandidates.length === 0) {
           return { ordered: [], rawCount: 0, deferredInFlight: true };
         }
+        incomplete = true;
         break;
       }
       totalRawFromIndexer += res.rawCount;
@@ -1808,7 +1813,6 @@ export class AlbumResolver {
       }
       if (hasWellMatched) break;
       if (res.errored) break;
-      if (!res.fromCache && interactive && res.elapsedMs >= 1400) break;
     }
 
     if (rawCandidates.length === 0) {
@@ -2012,7 +2016,10 @@ export class AlbumResolver {
     const debridFallbacks = stage.debridFallbacks || (stage.debridFallbacks = []);
 
     const listed = this.listReleaseFiles(stage, cand);
-    if (!listed) return false;
+    if (!listed) {
+      stage.searchIncomplete = true;
+      return false;
+    }
     const files = listed.files;
     const isCached = listed.cached;
 
@@ -2228,7 +2235,12 @@ export class AlbumResolver {
       (Array.isArray(req.client?.exclude) ? req.client!.exclude : []).map((s) => String(s))
     );
 
-    const cached = this.cache.get<CachedConcertResolution>(concertCacheKey(concertId));
+    const current = this.cache.get<CachedConcertResolution>(concertCacheKey(concertId));
+    let cached = current && this.canReuseResolution(current) ? current : null;
+    if (!cached) {
+      const legacy = this.cache.get<CachedConcertResolution>(`concert_rel_v2:${concertId}`);
+      if (legacy && !legacy.negative && legacy.releases.length > 0) cached = legacy;
+    }
     if (cached) {
       if (cached.negative) {
         return { sources: [], ttlSec: this.negativeResponseTtlSec(cached) };
@@ -2239,6 +2251,7 @@ export class AlbumResolver {
       }
       if (excluded.size > 0) {
         this.cache.delete(concertCacheKey(concertId));
+        this.cache.delete(`concert_rel_v2:${concertId}`);
         this.cache.delete(concertStageKey(concertId));
       } else {
         return { sources: [], ttlSec: NEGATIVE_RESPONSE_EMPTY_TTL_SEC };
@@ -2365,7 +2378,10 @@ export class AlbumResolver {
       }
       const elapsed = this.env.now() - startMs;
       if (qi > 0 && interactive) {
-        if (elapsed >= 1400) break;
+        if (elapsed >= 1400) {
+          incomplete = true;
+          break;
+        }
       }
       const timeoutMs = interactive
         ? (qi === 0 ? 2500 : Math.max(800, Math.min(1800, 3200 - elapsed)))
@@ -2382,6 +2398,7 @@ export class AlbumResolver {
         if (rawCandidates.length === 0) {
           return { ordered: [], rawCount: 0, deferredInFlight: true };
         }
+        incomplete = true;
         break;
       }
       totalRawFromIndexer += res.rawCount;
@@ -2402,7 +2419,6 @@ export class AlbumResolver {
       }
       if (hasWellMatched) break;
       if (res.errored) break;
-      if (!res.fromCache && interactive && res.elapsedMs >= 1400) break;
     }
 
     if (rawCandidates.length === 0) {
@@ -2513,7 +2529,7 @@ export class AlbumResolver {
       const concert = this.loadConcertTarget(concertId, item);
       if (!concert) {
         this.env.log("warn", `resolve-concert: could not load metadata for ${concertId}`);
-        return { done: true, verifiedCount: 0 };
+        return { done: true, verifiedCount: 0, inconclusive: true };
       }
 
       this.env.log(
@@ -2603,7 +2619,10 @@ export class AlbumResolver {
     startMs: number
   ): boolean {
     const listed = this.listReleaseFiles(stage, cand);
-    if (!listed) return false;
+    if (!listed) {
+      stage.searchIncomplete = true;
+      return false;
+    }
     const files = listed.files;
     const isCached = listed.cached;
 
@@ -2735,6 +2754,7 @@ export class AlbumResolver {
       expiresAt: now + ttlMs,
       releases: finalReleases,
       negative: finalReleases.length === 0,
+      completedSearch: finalReleases.length === 0 || undefined,
     };
     this.cache.set(concertCacheKey(concertId), record, ttlMs);
     this.cache.delete(concertStageKey(concertId));

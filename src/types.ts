@@ -245,10 +245,11 @@ export interface HostEnv {
   sources: {
     resolve: (q: SourceQuery) => {
       candidates?: SourceCandidate[];
+      done?: boolean;
       /** Indexers still searching in the background (early-returning indexer_search). */
       pending?: Array<{ indexerId?: string; indexer?: string }>;
       /** Per-indexer outcome: answered, pending, timed_out, skipped or error. */
-      indexers?: Array<{ indexerId?: string; indexer?: string; status?: string; results?: number }>;
+      indexers?: Array<{ indexerId?: string; indexer?: string; status?: string; results?: number; ms?: number; reason?: string }>;
     };
   };
 }
@@ -346,6 +347,7 @@ export interface CachedAlbumResolution {
   expiresAt: number;
   releases: VerifiedAlbumRelease[];
   negative?: boolean;
+  completedSearch?: boolean;
 }
 
 export interface VerifiedConcertRelease {
@@ -372,6 +374,7 @@ export interface CachedConcertResolution {
   expiresAt: number;
   releases: VerifiedConcertRelease[];
   negative?: boolean;
+  completedSearch?: boolean;
 }
 
 export interface LyricsResult {

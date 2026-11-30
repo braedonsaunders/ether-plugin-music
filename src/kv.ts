@@ -135,6 +135,9 @@ const LEGACY_BLOAT_PREFIXES = [
   "alb_rel_v5:",
   "alb_stage:",
   "alb_stage_v4:",
+  "alb_stage_v6:",
+  "concert_stage_v2:",
+  "sq_v1:",
   "concert_rel_v1:",
 ];
 
@@ -281,7 +284,7 @@ export class KVCache {
     }
 
     // 1b. Short-lived search dedup memos (rebuilt safely after 5 min window).
-    for (const k of listSafe("sq_v1:")) {
+    for (const k of listSafe("sq_v2:")) {
       if (deleted >= maxDeletes) return deleted;
       tryDelete(k);
     }
