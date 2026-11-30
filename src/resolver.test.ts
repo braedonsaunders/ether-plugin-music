@@ -32,7 +32,7 @@ import { buildConcertItem, getCuratedConcertById } from "./concerts.ts";
 import { isRejectedReleaseForRequest, parseTrackFilename } from "./normalize.ts";
 
 function makeFakeHost(opts: {
-  onResolve?: (q: SourceQuery) => { candidates?: SourceCandidate[] };
+  onResolve?: HostEnv["sources"]["resolve"];
   settings?: Record<string, unknown>;
 } = {}): { env: HostEnv; kvMap: Map<string, string>; calls: SourceQuery[] } {
   const kvMap = new Map<string, string>();
@@ -1988,7 +1988,7 @@ test("0.2.6: negative results are cached per album for 30m (empty) / 60m (unmatc
       resolve: (q) => {
         if (q.kind === "indexer_search") {
           emptySearches++;
-          return { candidates: [] };
+          return { candidates: [], indexers: [{ status: "answered" }] };
         }
         return { candidates: [] };
       },
@@ -2041,6 +2041,7 @@ test("0.2.6: negative results are cached per album for 30m (empty) / 60m (unmatc
         if (q.kind === "indexer_search") {
           unmatchedSearches++;
           return {
+            indexers: [{ status: "answered" }],
             candidates: [
               { title: "Daft Punk - Greatest Hits (2010) [FLAC]", nzbUrl: "https://althub.test/gh.nzb", indexer: "altHUB", size: 200_000_000 },
             ],
@@ -2137,7 +2138,7 @@ test("0.2.6: never repeats the same (album, query) within the short dedup window
     settings
   );
 
-  // 1. Initial resolve searches once; failover (exclude nzb1) reuses sq_v1 memo with ZERO new searches!
+  // 1. Initial resolve searches once; failover (exclude nzb1) reuses the search memo with ZERO new searches!
   const first = resolver.resolve({ item: trackItemFor(album, 0) });
   assert.equal(first.sources.length, 1);
   assert.equal(searchCount, 1);
@@ -2323,9 +2324,14 @@ test("a song its album could not play is found on a single carrying the same rec
     nzbUrl: "https://api.nzbgeek.info/api?t=get&id=omt-single",
     size: 90_000_000,
   };
+  let skipAlternate = true;
   const { env, calls } = makeFakeHost({
     onResolve: (q) => {
-      if (q.kind === "indexer_search") return { candidates: /one more time/i.test(q.query || "") ? [single] : [] };
+      if (q.kind === "indexer_search") {
+        const alternate = /one more time/i.test(q.query || "");
+        if (alternate && skipAlternate) return { candidates: [], indexers: [{ status: "skipped", reason: "paused_backoff" }] };
+        return { candidates: alternate ? [single] : [], indexers: [{ status: "answered" }] };
+      }
       if (q.kind === "release_files") {
         return { candidates: [{ ...q.candidate!, files: [
           { index: 0, path: "01 - One More Time.flac", size: 40_000_000 },
@@ -2358,6 +2364,10 @@ test("a song its album could not play is found on a single carrying the same rec
   const item = trackItemFor(album, 0);
   item.hints = { ...(item.hints || {}), isrc: "GBDUW0000053" };
 
+  assert.equal(resolver.resolve({ item }).pending, true);
+  assert.equal(cache.get(albumCacheKey("rec-GBDUW0000053")), null);
+  assert.equal(cache.get(albumCacheKey("rec-GBDUW0000053-0")), null);
+  skipAlternate = false;
   let res = resolver.resolve({ item });
   for (let i = 0; res.pending && i < 12; i++) res = resolver.resolve({ item });
   assert.equal(res.pending, undefined);
@@ -2368,7 +2378,91 @@ test("a song its album could not play is found on a single carrying the same rec
   assert.ok(!calls.some((q) => q.kind === "indexer_search" && /club hits/i.test(q.query || "")));
   // Any album's copy of the same recording now plays from the remembered answer at once.
   const other = { ...item, id: "tr-999", parentId: "al-999", hints: { ...(item.hints || {}), albumId: "al-999", albumTitle: "Club Hits 2001" } };
-  cache.set(albumCacheKey("al-999"), { albumId: "al-999", resolvedAt: 0, expiresAt: Date.now() + 60_000, releases: [], negative: true }, 60_000);
+  cache.set(albumCacheKey("al-999"), { albumId: "al-999", resolvedAt: env.now(), expiresAt: env.now() + 60_000, releases: [], negative: true, completedSearch: true }, 60_000);
   const again = resolver.resolve({ item: other });
   assert.equal(again.sources[0]?.release?.candidate?.nzbUrl, single.nzbUrl);
+});
+
+test("cache-only detail and incomplete search results never delay another track's first Play", () => {
+  const album = sampleDiscoveryAlbum();
+  const answered = { indexerId: "live", status: "answered", ms: 200 };
+  const skipped = { indexerId: "cold", status: "skipped", ms: 0 };
+  const release: SourceCandidate = {
+    title: "Daft Punk - Discovery (2001) [FLAC]",
+    indexer: "Live",
+    nzbUrl: "https://live.test/discovery.nzb",
+    size: 430_000_000,
+  };
+  const settings = {
+    qualityPreference: "flac_preferred" as const,
+    newznabCategories: "3000,3010,3040",
+    videoQualityPreference: "uhd_preferred" as const,
+    concertNewznabCategories: "2000,2040,2045,3020,5000",
+    curatedSize: "standard" as const,
+    enrichMusicBrainz: false,
+  };
+  const inconclusiveAnswers: Array<ReturnType<HostEnv["sources"]["resolve"]>> = [
+    { candidates: [], indexers: [skipped] },
+    { candidates: [], indexers: [answered, { ...skipped, reason: "paused_backoff" }] },
+    { candidates: [], indexers: [answered, { indexerId: "cold", status: "not_attempted" }] },
+    { candidates: [], indexers: [] },
+    { candidates: [], indexers: [answered], done: false },
+    {
+      candidates: [{ ...release, title: "Daft Punk - Greatest Hits (2010) [FLAC]" }],
+      indexers: [answered, skipped],
+    },
+  ];
+
+  for (const detailAnswer of inconclusiveAnswers) {
+    let detail = true;
+    const { env, calls, kvMap } = makeFakeHost({
+      onResolve: (q) => {
+        if (q.kind === "indexer_search") {
+          return detail ? detailAnswer : { candidates: [release], indexers: [answered] };
+        }
+        if (q.kind === "release_files") {
+          return { candidates: [{ ...release, files: album.tracks.map((t, index) => ({
+            index, path: `0${index + 1} - ${t.title}.flac`, size: 30_000_000,
+          })) }] };
+        }
+        if (q.kind === "usenet_check") {
+          return { candidates: [{ ...release, usenetCheck: { available: true, checked: 8, missing: 0 } }] };
+        }
+        return { candidates: [] };
+      },
+    });
+    const cache = new KVCache(env);
+    cache.set(`album_v2:${album.id}`, album, 60_000);
+    const oldPoison = {
+      albumId: album.id, resolvedAt: env.now(), expiresAt: env.now() + 60_000, releases: [], negative: true,
+    };
+    cache.set(`alb_rel_v6:${album.id}`, oldPoison, 60_000);
+    cache.set(`sq_v1:${album.id}:daft punk discovery`, { status: "done", at: env.now(), rawCount: 0 }, 60_000);
+    const catalog = new MusicCatalog(env, cache, new DeezerClient(env, cache), new MusicBrainzClient(env, cache), settings);
+    const resolver = new AlbumResolver(env, cache, catalog, settings);
+    const detailTrack = trackItemFor(album, 0);
+    detailTrack.hints = { ...detailTrack.hints, isrc: "GBDUW0000053" };
+
+    assert.equal(resolver.resolve({ item: detailTrack }).pending, true);
+    assert.equal(cache.get(albumCacheKey(album.id)), null);
+    assert.equal(cache.get(albumCacheKey("rec-GBDUW0000053")), null);
+    assert.equal(kvMap.has(searchMemoKey(album.id, "Daft Punk Discovery")), false);
+
+    // Simulate a fresh negative without provenance and Play on a different runtime worker.
+    cache.set(albumCacheKey(album.id), oldPoison, 60_000);
+    detail = false;
+    const previousSearchCount = calls.filter((q) => q.kind === "indexer_search").length;
+    const playCache = new KVCache(env);
+    const playResolver = new AlbumResolver(env, playCache, catalog, settings);
+    const result = playResolver.resolve({ item: trackItemFor(album, 1) });
+    assert.equal(calls.filter((q) => q.kind === "indexer_search").length, previousSearchCount + 1);
+    assert.equal(result.sources[0]?.release?.fileHint, "02 - Aerodynamic.flac");
+
+    const upgraded = cache.get(albumCacheKey(album.id), { fresh: true });
+    assert.ok(upgraded);
+    cache.set(`alb_rel_v6:${album.id}`, upgraded, 60_000);
+    cache.delete(albumCacheKey(album.id));
+    assert.equal(resolver.resolve({ item: trackItemFor(album, 2) }).sources[0]?.release?.fileHint, "03 - Digital Love.flac");
+    assert.equal(calls.filter((q) => q.kind === "indexer_search").length, previousSearchCount + 1);
+  }
 });
