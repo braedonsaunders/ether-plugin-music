@@ -515,14 +515,13 @@
                 "level": "track",
                 "sort": "added",
                 "direction": "desc",
-                "filters": [
-                  {
-                    "field": "viewer",
-                    "value": {
-                      "favorite": true
-                    }
-                  }
-                ],
+                "filters": {
+                  "match": "any",
+                  "rules": [
+                    { "field": "viewer", "value": { "favorite": true } },
+                    { "field": "viewer", "value": { "ratingAtLeast": 8 } }
+                  ]
+                },
                 "purpose": "liked"
               }
             ]
