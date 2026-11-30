@@ -150,10 +150,14 @@ const INCONCLUSIVE_WINDOW_MS = 3 * 60 * 1000;
 const INCOMPLETE_MEMO_TTL_MS = 30 * 1000;
 const UNCONFIRMED_NEGATIVE_GRACE_MS = 2 * 60 * 1000;
 
-/** A miss requires an explicit answer from every indexer. Ether reports cache-only skips here. */
-export function searchIncomplete(res: { done?: boolean; pending?: unknown[]; indexers?: Array<{ status?: string }> } | null | undefined): boolean {
-  return !res?.indexers?.length || res.done === false || Boolean(res.pending?.length) ||
-    res.indexers.some((s) => s.status !== "answered");
+/** A miss requires an answer from every applicable indexer. A cache-only skip is inconclusive. */
+export function searchIncomplete(res: ReturnType<HostEnv["sources"]["resolve"]> | null | undefined): boolean {
+  if (res?.done === false || res?.pending?.length) return true;
+  const indexers = res?.indexers ?? [];
+  return !indexers.some((indexer) => indexer.status === "answered") ||
+    indexers.some((indexer) =>
+      indexer.status !== "answered" && !(indexer.status === "error" && indexer.error === "category_unsupported")
+    );
 }
 
 function compactCandidateForMemo(c: SourceCandidate): SourceCandidate {
