@@ -2485,3 +2485,44 @@ test("cache-only detail and incomplete search results never delay another track'
     assert.equal(calls.filter((q) => q.kind === "indexer_search").length, previousSearchCount + 1);
   }
 });
+
+test("a self-titled album does not match the artist's other releases", () => {
+  const album = { artistName: "Metallica", title: "Metallica (Remastered 2021)", year: 1991, releaseType: "album" as const, durationSec: 3750 };
+  const score = (title: string) =>
+    preScoreAlbumCandidate({ title, nzbUrl: "https://x.test/1", indexer: "x" }, album, "flac_preferred");
+
+  for (const other of [
+    "Metallica - Nothing Else Matters CDM (Wav + Mp3)",
+    "Metallica-ReLoad-REMASTERED-24BIT-WEB-FLAC-2026-ENTiTLED",
+    "Metallica - Reload (1997) [FLAC 24bit-96kHz]-NICFEIN",
+    "Metallica - Master of Puppets (1986) [FLAC]",
+    "Metallica.-.S&M.(1999).[FLAC].88",
+    "Metallica - (1991) The Unforgiven (CDS)",
+    '[2/6] "6711_Disc 2/Disc 2/Metallica - Mandatory Metallica (US Promo CD, Disc 2).flac"',
+    '[2/10] "Metallica - One 1989 UK Vertigo METCD5/Metallica - One (Vertigo METCD5).flac"',
+  ]) {
+    const pre = score(other);
+    assert.equal(pre.accepted, false, `${other} is another title`);
+    assert.match(pre.reasons.join(" "), /self-titled/);
+  }
+  for (const same of [
+    "Metallica-Metallica-REMASTERED-24BIT-WEB-FLAC-2021-ENTiTLED",
+    "Metallica - Metallica (1991) [FLAC]",
+    "Metallica (1991) [FLAC]",
+    "Metallica 1991 Vertigo FLAC",
+    "Metallica - The Black Album (1991) FLAC",
+    "Metallica.-.Metallica.[1991].[MP3.320].88 [54d0d6b31]",
+    "Metallica - 1991 - Metallica (The Black Album) (2001) 96-24 - Metallica - 1991 - Metallica",
+  ]) {
+    assert.equal(score(same).accepted, true, `${same} is the album`);
+  }
+  // An album that is not self-titled is unaffected.
+  assert.equal(
+    preScoreAlbumCandidate(
+      { title: "Metallica - Reload (1997) [FLAC]", nzbUrl: "https://x.test/1", indexer: "x" },
+      { ...album, title: "Reload", year: 1997 },
+      "flac_preferred"
+    ).accepted,
+    true
+  );
+});
