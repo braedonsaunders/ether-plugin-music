@@ -12,7 +12,13 @@ import { KVCache, isHostFaultOrAbort } from "./kv.ts";
 import { DeezerClient } from "./deezer.ts";
 import { MusicBrainzClient } from "./musicbrainz.ts";
 import { MusicCatalog } from "./catalog.ts";
-import { stripEditionSuffix, normalizeText } from "./normalize.ts";
+import {
+  stripEditionSuffix,
+  normalizeText,
+  indexerQueryText,
+  joinedArtistSpelling,
+  coreReleaseTitle,
+} from "./normalize.ts";
 import {
   AlbumResolver,
   albumCacheKey,
@@ -2484,4 +2490,79 @@ test("cache-only detail and incomplete search results never delay another track'
     assert.equal(resolver.resolve({ item: trackItemFor(album, 2) }).sources[0]?.release?.fileHint, "03 - Digital Love.flac");
     assert.equal(calls.filter((q) => q.kind === "indexer_search").length, previousSearchCount + 1);
   }
+});
+
+function resolverFor(album: CanonicalAlbum, onResolve: (q: SourceQuery) => { candidates: SourceCandidate[] }) {
+  const { env } = makeFakeHost({ onResolve });
+  const cache = new KVCache(env);
+  cache.set(`album_v2:${album.id}`, album, 60_000);
+  const settings = {
+    qualityPreference: "flac_preferred" as const,
+    newznabCategories: "3000,3010,3040",
+    videoQualityPreference: "uhd_preferred" as const,
+    concertNewznabCategories: "2000,2040,2045,3020,5000",
+    curatedSize: "standard" as const,
+    enrichMusicBrainz: false,
+  };
+  const catalog = new MusicCatalog(env, cache, new DeezerClient(env, cache), new MusicBrainzClient(env, cache), settings);
+  return new AlbumResolver(env, cache, catalog, settings);
+}
+
+test("search text: punctuation and accents in names, and tags a release name never carries", () => {
+  assert.equal(indexerQueryText("AC/DC"), "AC DC");
+  assert.equal(indexerQueryText("Beyoncé"), "Beyonce");
+  assert.equal(indexerQueryText("Guns N' Roses"), "Guns N Roses");
+  assert.equal(indexerQueryText("Simon & Garfunkel"), "Simon Garfunkel");
+  assert.equal(indexerQueryText("A$AP Rocky"), "ASAP Rocky");
+  assert.equal(indexerQueryText("Кино"), "Кино", "letters of other scripts are kept");
+  assert.equal(indexerQueryText("Кайно"), "Кайно", "only Latin accents are folded");
+
+  assert.equal(joinedArtistSpelling("AC/DC"), "ACDC");
+  assert.equal(joinedArtistSpelling("R.E.M."), "REM");
+  assert.equal(joinedArtistSpelling("blink-182"), "blink182");
+  assert.equal(joinedArtistSpelling("Daft Punk"), "");
+
+  assert.equal(
+    coreReleaseTitle("Flower In A Hurricane (feat. Tame Impala, SZA, King Gizzard & the Lizard Wizard) [From GTAVI: Original Score]"),
+    "Flower In A Hurricane"
+  );
+  assert.equal(coreReleaseTitle("Interstellar (Original Motion Picture Soundtrack)"), "Interstellar");
+  assert.equal(coreReleaseTitle("Metallica (Remastered 2021)"), "Metallica");
+  assert.equal(coreReleaseTitle("Discovery"), "Discovery");
+});
+
+test("an artist name with punctuation is searched as words, then as one word", () => {
+  const album: CanonicalAlbum = { ...sampleDiscoveryAlbum(), id: "al-9410086", artistName: "AC/DC", title: "Highway to Hell", year: 1979 };
+  const queries: string[] = [];
+  const resolver = resolverFor(album, (q) => {
+    if (q.kind === "indexer_search") queries.push(q.query || "");
+    return { candidates: [] };
+  });
+  resolver.resolve({ item: trackItemFor(album, 0) });
+  assert.equal(queries[0], "AC DC Highway to Hell");
+  assert.ok(queries.includes("ACDC Highway to Hell"), `joined spelling is searched too: ${queries.join(" | ")}`);
+});
+
+test("a single is searched and matched by its title alone", () => {
+  const album: CanonicalAlbum = {
+    ...sampleDiscoveryAlbum(),
+    id: "al-1119445672",
+    artistName: "Justice",
+    title: "Flower In A Hurricane (feat. Tame Impala, SZA, King Gizzard & the Lizard Wizard) [From GTAVI: Original Score]",
+    year: 2026,
+  };
+  const queries: string[] = [];
+  const resolver = resolverFor(album, (q) => {
+    if (q.kind === "indexer_search") queries.push(q.query || "");
+    return { candidates: [] };
+  });
+  resolver.resolve({ item: trackItemFor(album, 0) });
+  assert.equal(queries[0], "Justice Flower In A Hurricane");
+
+  const pre = preScoreAlbumCandidate(
+    { title: "Justice-Flower_In_A_Hurricane-SINGLE-WEB-FLAC-2026-GRP", nzbUrl: "https://x.test/1", indexer: "x" },
+    { artistName: album.artistName, title: album.title, year: 2026, releaseType: "single", durationSec: 200 },
+    "flac_preferred"
+  );
+  assert.equal(pre.accepted, true, pre.reasons.join(", "));
 });

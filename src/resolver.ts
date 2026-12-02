@@ -27,10 +27,13 @@ import type { MBRecordingRelease } from "./musicbrainz.ts";
 import { getCuratedConcertById, type CuratedConcert } from "./concerts.ts";
 import {
   audioFormatOfPath,
+  coreReleaseTitle,
+  indexerQueryText,
   isArchivePath,
   isConcertExtraOrSamplePath,
   isRejectedConcertVideoRelease,
   isRejectedReleaseForRequest,
+  joinedArtistSpelling,
   normalizeText,
   parseTrackFilename,
   stripEditionSuffix,
@@ -391,7 +394,7 @@ export function preScoreAlbumCandidate(
 
   const normRel = normalizeText(relTitle);
   const normArtist = normalizeText(album.artistName);
-  const cleanAlbum = stripEditionSuffix(album.title);
+  const cleanAlbum = coreReleaseTitle(album.title);
   const normAlbum = normalizeText(cleanAlbum);
 
   const reasons: string[] = [];
@@ -1731,12 +1734,19 @@ export class AlbumResolver {
     deferredInFlight: boolean;
     incomplete?: boolean;
   } {
-    const cleanArtist = album.artistName.trim();
-    const cleanAlbum = stripEditionSuffix(album.title).trim();
+    // Indexers match words: punctuation and accents in a name ("AC/DC", "Beyoncé") and tags a
+    // release name never carries ("(feat. ...)", "[From ...]") make a query match little or nothing.
+    const cleanArtist = indexerQueryText(album.artistName) || album.artistName.trim();
+    const cleanAlbum = indexerQueryText(coreReleaseTitle(album.title)) || stripEditionSuffix(album.title).trim();
     // Primary query without year captures both "(2001)" and undated album packs in ONE search;
     // only fall back sequentially to the year-scoped variant when the primary returned noisy
     // non-matching results and no well-matched release has been found yet.
     const queries: string[] = [`${cleanArtist} ${cleanAlbum}`];
+    // "ACDC" beside "AC DC": some indexers only match the spelling a release name uses.
+    const joinedArtist = joinedArtistSpelling(album.artistName);
+    if (joinedArtist) {
+      queries.push(`${joinedArtist} ${cleanAlbum}`);
+    }
     if (album.year > 0) {
       queries.push(`${cleanArtist} ${cleanAlbum} ${album.year}`);
     }
