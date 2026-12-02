@@ -17,6 +17,8 @@ import {
   AlbumResolver,
   albumCacheKey,
   buildArchiveTrackHint,
+  archiveCannotHoldAlbum,
+  archiveSingleTrackOf,
   classifyReleaseQuality,
   classifyVideoQuality,
   expandReleaseFiles,
@@ -2485,3 +2487,165 @@ test("cache-only detail and incomplete search results never delay another track'
     assert.equal(calls.filter((q) => q.kind === "indexer_search").length, previousSearchCount + 1);
   }
 });
+
+function resolverFor(album: CanonicalAlbum, onResolve: (q: SourceQuery) => { candidates: SourceCandidate[] }) {
+  const { env } = makeFakeHost({ onResolve });
+  const cache = new KVCache(env);
+  cache.set(`album_v2:${album.id}`, album, 60_000);
+  const settings = {
+    qualityPreference: "flac_preferred" as const,
+    newznabCategories: "3000,3010,3040",
+    videoQualityPreference: "uhd_preferred" as const,
+    concertNewznabCategories: "2000,2040,2045,3020,5000",
+    curatedSize: "standard" as const,
+    enrichMusicBrainz: false,
+  };
+  const catalog = new MusicCatalog(env, cache, new DeezerClient(env, cache), new MusicBrainzClient(env, cache), settings);
+  return new AlbumResolver(env, cache, catalog, settings);
+}
+
+function archiveAlbum(id: string, artist: string, title: string, trackTitles: string[], dur: number): CanonicalAlbum {
+  const base = sampleDiscoveryAlbum();
+  return {
+    ...base,
+    id,
+    artistName: artist,
+    title,
+    trackCount: trackTitles.length,
+    tracks: trackTitles.map((tt, i) => ({
+      id: `${id}-t${i}`,
+      deezerTrackId: 5000 + i,
+      title: tt,
+      disc: 1,
+      trackNumber: i + 1,
+      durationSec: dur,
+      explicit: false,
+      artistName: artist,
+    })),
+  };
+}
+
+function archiveFallbackSources(album: CanonicalAlbum, title: string, totalBytes: number, idx: number) {
+  const cand: SourceCandidate = { title, nzbUrl: "https://althub.test/api?t=get&id=55", indexer: "altHUB", size: totalBytes };
+  const half = Math.floor(totalBytes / 2);
+  const resolver = resolverFor(album, (q) => {
+    if (q.kind === "indexer_search") return { candidates: [cand] };
+    if (q.kind === "release_files") {
+      return {
+        candidates: [
+          {
+            ...q.candidate!,
+            files: [
+              { index: 0, path: "rel.part01.rar", size: half },
+              { index: 1, path: "rel.part02.rar", size: totalBytes - half },
+            ],
+          },
+        ],
+      };
+    }
+    if (q.kind === "usenet_check") {
+      return { candidates: [{ nzbUrl: q.nzbUrl, usenetCheck: { available: true, checked: 4, missing: 0 } }] };
+    }
+    return { candidates: [] };
+  });
+  let res = resolver.resolve({ item: trackItemFor(album, idx) });
+  for (let i = 0; i < 6 && res.pending; i++) res = resolver.resolve({ item: trackItemFor(album, idx) });
+  return res.sources.length;
+}
+
+test("archive fallback: refuses a release below the size floor, never a real album", () => {
+  const names = (n: number, f: (i: number) => string) => Array.from({ length: n }, (_, i) => f(i));
+  // DJ Kimo shape: 9 tracks of 350 s, FLAC, ~50 MB (floor 63 MB). The single's track gets it, others do not.
+  const kimo = archiveAlbum("al-kimo", "DJ Kimo", "Dreams", ["Theater Of Dreams", ...names(8, (i) => `Kimo Song Number ${i + 1}`)], 350);
+  const kimoTitle = "DJ Kimo EGY-Theater of Dreams-SFR519-16BIT-WEB-FLAC-2024-AFO";
+  assert.equal(archiveSingleTrackOf(kimo, kimoTitle), kimo.tracks[0].id);
+  assert.equal(archiveFallbackSources(kimo, kimoTitle, 50_000_000, 4), 0, "other tracks refused");
+  assert.equal(archiveFallbackSources(kimo, kimoTitle, 50_000_000, 0), 1, "the matching track still gets it");
+
+  // Must accept.
+  const thriller = archiveAlbum("al-thr", "Michael Jackson", "Thriller", ["Wanna Be Startin Somethin", "Baby Be Mine", "The Girl Is Mine", "Thriller", "Beat It", "Billie Jean", "Human Nature", "PYT", "The Lady In My Life"], 280);
+  assert.equal(archiveSingleTrackOf(thriller, "Michael Jackson-Thriller-CD-FLAC-1982"), null, "title track is not a single");
+  assert.equal(archiveFallbackSources(thriller, "Michael Jackson-Thriller-CD-FLAC-1982", 250_000_000, 5), 1);
+  const selfTitled = archiveAlbum("al-self", "Band", "Band", ["Band", ...names(9, (i) => `Self Song ${i + 1}`)], 240);
+  assert.equal(archiveFallbackSources(selfTitled, "Band-Band-WEB-FLAC-2020", 250_000_000, 3), 1);
+  const wave = archiveAlbum("al-wave", "New Wave Band", "Album", names(12, (i) => `Wave Song ${i + 1}`), 240);
+  assert.equal(archiveFallbackSources(wave, "New Wave Band-Album-WEB-320-MP3-2020", 110_000_000, 2), 1);
+  const promo = archiveAlbum("al-promo", "Band", "Album", names(12, (i) => `Promo Song ${i + 1}`), 240);
+  assert.equal(archiveFallbackSources(promo, "Band-Album-PROMO-CD-FLAC-2020", 900_000_000, 2), 1);
+  const life = archiveAlbum("al-life", "Band", "Single Life", names(12, (i) => `Life Song ${i + 1}`), 240);
+  assert.equal(archiveFallbackSources(life, "Band-Single Life-WEB-FLAC", 400_000_000, 2), 1);
+  const f300 = archiveAlbum("al-f300", "Band", "Album", names(12, (i) => `Flac Song ${i + 1}`), 240);
+  assert.equal(archiveFallbackSources(f300, "Band-Album-WEB-FLAC-2020", 12 * 240 * 37_500, 2), 1, "FLAC at 300 kbps");
+  const mp3 = archiveAlbum("al-128", "Band", "Album", names(12, (i) => `Low Song ${i + 1}`), 210);
+  assert.equal(archiveFallbackSources(mp3, "Band-Album-WEB-128-MP3-2024", 40_000_000, 2), 1);
+
+  // Format tokens only: Wave, Palace, Malachi are not WAV or ALAC.
+  const probe = archiveAlbum("al-probe", "Band", "Album", names(10, (i) => `P ${i}`), 300);
+  assert.equal(archiveCannotHoldAlbum(probe, "Palace-Malachi-Wave-Album-MP3", [{ size: 20_000_000 }]), false);
+  assert.equal(archiveCannotHoldAlbum(probe, "Band-Album-WAV", [{ size: 20_000_000 }]), true);
+  assert.equal(archiveCannotHoldAlbum(probe, "Band-Album-FLAC", [{ size: 0 }]), false, "unknown size never refuses");
+  const noDur = archiveAlbum("al-nodur", "Band", "Album", names(10, (i) => `N ${i}`), 0);
+  assert.equal(archiveCannotHoldAlbum(noDur, "Band-Album-FLAC", [{ size: 1_000_000 }]), false, "unknown durations never refuse");
+  // Track titles that are generic or short never mark a single.
+  const generic = archiveAlbum("al-gen", "Band", "Album", ["Intro", "Home", "Aaa", ...names(6, (i) => `Gen Song ${i + 1}`)], 200);
+  assert.equal(archiveSingleTrackOf(generic, "Band-Intro-Home-Aaa-FLAC"), null);
+});
+
+test("archive fallback: a peek of volume 1 with 2 audio members does not refuse a big 12-track FLAC album", () => {
+  const base = sampleDiscoveryAlbum();
+  const album: CanonicalAlbum = {
+    ...base,
+    id: "al-big12",
+    trackCount: 12,
+    tracks: Array.from({ length: 12 }, (_, i) => ({
+      id: `tr-b${i}`,
+      deezerTrackId: 700 + i,
+      title: `Discovery Piece ${i + 1}`,
+      disc: 1,
+      trackNumber: i + 1,
+      durationSec: 240,
+      explicit: false,
+      artistName: "Daft Punk",
+    })),
+  };
+  const cand: SourceCandidate = {
+    title: "Daft Punk-Discovery-WEB-FLAC-2001-AFO",
+    nzbUrl: "https://althub.test/api?t=get&id=99",
+    indexer: "altHUB",
+    size: 400_000_000,
+  };
+  const resolver = resolverFor(album, (q) => {
+    if (q.kind === "indexer_search") return { candidates: [cand] };
+    if (q.kind === "release_files") {
+      return {
+        candidates: [
+          {
+            ...q.candidate!,
+            files: [
+              {
+                index: 0,
+                path: "dp.part01.rar",
+                size: 100_000_000,
+                members: [
+                  { index: 0, path: "01 - Discovery Piece 1.flac", size: 30_000_000, stored: true },
+                  { index: 1, path: "02 - Discovery Piece 2.flac", size: 30_000_000, stored: true },
+                ],
+              },
+              { index: 1, path: "dp.part02.rar", size: 100_000_000 },
+              { index: 2, path: "dp.part03.rar", size: 100_000_000 },
+              { index: 3, path: "dp.part04.rar", size: 100_000_000 },
+            ],
+          },
+        ],
+      };
+    }
+    if (q.kind === "usenet_check") {
+      return { candidates: [{ nzbUrl: q.nzbUrl, usenetCheck: { available: true, checked: 4, missing: 0 } }] };
+    }
+    return { candidates: [] };
+  });
+  let res = resolver.resolve({ item: trackItemFor(album, 8) });
+  for (let i = 0; i < 6 && res.pending; i++) res = resolver.resolve({ item: trackItemFor(album, 8) });
+  assert.equal(res.sources.length, 1, "the fallback still offers the album");
+});
+
