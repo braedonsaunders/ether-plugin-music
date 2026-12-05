@@ -44,6 +44,8 @@ const NEGATIVE_EMPTY_CACHE_TTL_MS = 30 * 60 * 1000;
 const NEGATIVE_UNMATCHED_CACHE_TTL_MS = 60 * 60 * 1000;
 const NEGATIVE_RESPONSE_EMPTY_TTL_SEC = 600;
 const NEGATIVE_RESPONSE_UNMATCHED_TTL_SEC = 900;
+/** Answer lifetime of the empty answer given when Ether refused every known copy (see refusedCopiesAnswer). */
+const HOST_REFUSED_EMPTY_TTL_SEC = 30;
 const STAGE_CACHE_TTL_MS = 2 * 60 * 1000;
 const SEARCH_DEDUP_WINDOW_MS = 5 * 60 * 1000;
 const SEARCH_INFLIGHT_WAIT_MS = 6_000;
@@ -74,6 +76,31 @@ const MAX_RECORDING_RELEASES = 4;
 interface RecordingPlan {
   candidates: Array<{ title: string; artistName: string; year: number; releaseType: ReleaseType; trackCount: number }>;
   idx: number;
+}
+
+/**
+ * `client.host_refused`: the ids, a subset of `client.exclude`, that Ether itself refused while
+ * opening them (Ether 0.3.30 and later). Absent from older hosts and from a listener's own
+ * "play another version", so an empty set means the exclusion is the listener's choice.
+ */
+function hostRefusedIds(req: KindResolveRequest): Set<string> {
+  const ids = req.client?.host_refused;
+  return new Set(Array.isArray(ids) ? ids.filter((id): id is string => typeof id === "string" && id !== "") : []);
+}
+
+/** Below this much time left on the call, a resolve is Ether's same-press re-ask (it waits at most 3 s). */
+const HOST_REFUSED_SHORT_BUDGET_MS = 3500;
+
+/**
+ * Milliseconds left until the `X-Ether-Deadline` header (an RFC 3339 time Ether writes on every
+ * call, truncated to whole seconds so never later than the real deadline), or undefined when the
+ * header is absent or unreadable.
+ */
+export function deadlineBudgetMs(headers: Record<string, string> | undefined, nowMs: number): number | undefined {
+  if (!headers) return undefined;
+  const key = Object.keys(headers).find((k) => k.toLowerCase() === "x-ether-deadline");
+  const at = key ? Date.parse(String(headers[key])) : NaN;
+  return Number.isFinite(at) ? Math.max(0, at - nowMs) : undefined;
 }
 
 /**
@@ -1161,6 +1188,8 @@ export class AlbumResolver {
   private cache: KVCache;
   private catalog: MusicCatalog;
   private settings: PluginSettings;
+  /** Time left on the current /resolve call when Ether said so (X-Ether-Deadline), else undefined. */
+  private callBudgetMs: number | undefined;
 
   constructor(env: HostEnv, cache: KVCache, catalog: MusicCatalog, settings: PluginSettings) {
     this.env = env;
@@ -1176,7 +1205,8 @@ export class AlbumResolver {
    * interactive route budget (emitting { pending: true, retryInMs: 250 } only if additional file
    * probes are still needed). Never blocks on background WaitBackground gates.
    */
-  resolve(req: KindResolveRequest): KindResolveResponse {
+  resolve(req: KindResolveRequest, budgetMs?: number): KindResolveResponse {
+    this.callBudgetMs = budgetMs;
     const item = req.item;
     if (!item || !item.id) return { sources: [] };
 
@@ -1191,11 +1221,12 @@ export class AlbumResolver {
     const excluded = new Set(
       (Array.isArray(req.client?.exclude) ? req.client!.exclude : []).map((s) => String(s))
     );
+    const hostRefused = hostRefusedIds(req);
 
     const cached = this.cachedAlbum(albumId);
     if (cached) {
       if (cached.negative) {
-        return this.resolveRecording(item, excluded, this.negativeResponseTtlSec(cached));
+        return this.resolveRecording(item, excluded, this.negativeResponseTtlSec(cached), hostRefused);
       }
       const sources = this.buildTrackSources(item, cached.releases, excluded);
       if (sources.length > 0) {
@@ -1203,6 +1234,10 @@ export class AlbumResolver {
       }
       // If every cached release was excluded on failover, invalidate & re-resolve.
       if (excluded.size > 0) {
+        // Ether itself refused the copies (not the listener asking for another version): keep
+        // the record and answer at once. Ether's re-ask has about 3 s and cannot poll.
+        const refusedAnswer = this.refusedCopiesAnswer(item, cached.releases, excluded, hostRefused, `sq_v2:${albumId}:`);
+        if (refusedAnswer) return refusedAnswer;
         this.cache.delete(albumCacheKey(albumId));
         this.cache.delete(`alb_rel_v6:${albumId}`);
         this.cache.delete(albumStageKey(albumId));
@@ -1237,7 +1272,12 @@ export class AlbumResolver {
    * slice through the same staged album resolver, and remember the answer per recording so every
    * album holding that song plays it. Without an ISRC the album's answer stands.
    */
-  private resolveRecording(item: KindItem, excluded: Set<string>, emptyTtlSec: number): KindResolveResponse {
+  private resolveRecording(
+    item: KindItem,
+    excluded: Set<string>,
+    emptyTtlSec: number,
+    hostRefused: Set<string> = new Set()
+  ): KindResolveResponse {
     const hints = (item.hints || {}) as Record<string, unknown>;
     const recording = recordingOf(String(hints.isrc || ""));
     if (!recording) return { sources: [], ttlSec: emptyTtlSec };
@@ -1249,6 +1289,8 @@ export class AlbumResolver {
       const sources = this.buildTrackSources(item, releasesForItem(done.releases, item.id), excluded);
       if (sources.length > 0) return { sources, ttlSec: 3600 };
       if (excluded.size === 0) return { sources: [], ttlSec: emptyTtlSec };
+      const refusedAnswer = this.refusedCopiesAnswer(item, releasesForItem(done.releases, item.id), excluded, hostRefused, `sq_v2:${recId}-`, false);
+      if (refusedAnswer) return refusedAnswer;
       this.cache.delete(albumCacheKey(recId));
       this.cache.delete(`alb_rel_v6:${recId}`);
     }
@@ -1288,6 +1330,68 @@ export class AlbumResolver {
     }
     this.cache.set(recordingPlanKey(isrc), plan, ALBUM_CACHE_TTL_MS);
     return { pending: true, retryInMs: 250, sources: [] };
+  }
+
+  /**
+   * Ether refused every copy this record holds for the track (`client.host_refused`, a subset of
+   * `client.exclude`; Ether 0.3.30 and later). Resolving the album again cannot finish inside the
+   * few seconds Ether gives its same-press re-ask, so keep the record and answer at once: another
+   * copy the recording memo already holds (any album's copy of the same recording), else an empty
+   * answer. Returns null, so the usual re-resolve runs exactly as before, when:
+   * - there is no host_refused (an older host, or the listener asked for another version);
+   * - the listener's own exclusions alone already leave no copy of the track;
+   * - an unprobed candidate of an earlier search is still remembered: the usual path offers it
+   *   from that search memo without a new indexer search;
+   * - the call has time to spare (X-Ether-Deadline more than 3.5 s away, or no such header): the
+   *   usual path may find another copy, and it never returns an excluded id.
+   */
+  private refusedCopiesAnswer(
+    item: KindItem,
+    releases: VerifiedAlbumRelease[],
+    excluded: Set<string>,
+    hostRefused: Set<string>,
+    searchMemoPrefix: string,
+    readRecordingMemo = true
+  ): KindResolveResponse | null {
+    if (hostRefused.size === 0) return null;
+    const hints = (item.hints || {}) as Record<string, unknown>;
+    const recording = readRecordingMemo ? recordingOf(String(hints.isrc || "")) : undefined;
+    const memo = recording ? this.cachedAlbum(`rec-${recording.slice("isrc:".length)}`) : null;
+    const memoReleases = memo && !memo.negative ? releasesForItem(memo.releases, item.id) : [];
+    const ownExcluded = new Set(Array.from(excluded).filter((id) => !hostRefused.has(id)));
+    if (
+      this.buildTrackSources(item, releases, ownExcluded).length === 0 &&
+      this.buildTrackSources(item, memoReleases, ownExcluded).length === 0
+    ) {
+      return null;
+    }
+    const sources = this.buildTrackSources(item, memoReleases, excluded);
+    if (sources.length > 0) {
+      this.env.log("debug", `host-refused ${item.id}: answering ${sources.length} other known copies`);
+      return { sources, ttlSec: 3600 };
+    }
+    if (this.hasRememberedCandidate(searchMemoPrefix, excluded)) return null;
+    // A press with time to spare (or a host that does not say) searches as before: it may find
+    // another copy. Only the host's short same-press re-ask cannot wait for that.
+    if (this.callBudgetMs === undefined || this.callBudgetMs > HOST_REFUSED_SHORT_BUDGET_MS) return null;
+    this.env.log("debug", `host-refused ${item.id}: no other known copy, answering empty (short call, no new search)`);
+    return { sources: [], ttlSec: HOST_REFUSED_EMPTY_TTL_SEC };
+  }
+
+  /** True when a finished search of this entity still remembers a candidate that is not excluded. */
+  private hasRememberedCandidate(searchMemoPrefix: string, excluded: Set<string>): boolean {
+    let keys: string[] = [];
+    try {
+      keys = this.env.kv.list(searchMemoPrefix);
+    } catch (err) {
+      rethrowHostFault(err);
+    }
+    for (const key of keys) {
+      if (key.endsWith(":job")) continue;
+      const memo = this.cache.get<SearchQueryMemo>(key, { fresh: true });
+      if (memo?.status === "done" && (memo.candidates || []).some((c) => !excluded.has(candidateRefOf(c)))) return true;
+    }
+    return false;
   }
 
   private rememberRecordingMiss(recId: string): void {
