@@ -12,7 +12,7 @@ import { DeezerClient, RateLimitError } from "./deezer.ts";
 import { MusicBrainzClient } from "./musicbrainz.ts";
 import { LrclibClient } from "./lrclib.ts";
 import { MusicCatalog } from "./catalog.ts";
-import { AlbumResolver } from "./resolver.ts";
+import { AlbumResolver, deadlineBudgetMs } from "./resolver.ts";
 import { SUBSONIC_PREFIX, SubsonicAdapter, hostedSubsonicHost, setServerVersion } from "./subsonic.ts";
 
 export const PLUGIN_VERSION = "0.3.0";
@@ -209,7 +209,7 @@ export function createHandler(env?: HostEnv, subsonicHost?: () => import("./subs
       // 6. Track playback resolution (album-unit cached)
       if (path === "/ether/v1/kinds/music/resolve") {
         const resolveReq = body as KindResolveRequest;
-        return { status: 200, body: resolver.resolve(resolveReq) };
+        return { status: 200, body: resolver.resolve(resolveReq, deadlineBudgetMs(req.headers, host.now())) };
       }
 
       // 7. Async album resolution job (deduplicated by Ether resolver pool)

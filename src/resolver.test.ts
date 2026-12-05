@@ -9,6 +9,7 @@ import type {
   SourceQuery,
 } from "./types.ts";
 import { KVCache, isHostFaultOrAbort } from "./kv.ts";
+import { createHandler } from "./index.ts";
 import { DeezerClient } from "./deezer.ts";
 import { MusicBrainzClient } from "./musicbrainz.ts";
 import { MusicCatalog } from "./catalog.ts";
@@ -16,6 +17,7 @@ import { stripEditionSuffix, normalizeText } from "./normalize.ts";
 import {
   AlbumResolver,
   albumCacheKey,
+  deadlineBudgetMs,
   buildArchiveTrackHint,
   classifyReleaseQuality,
   classifyVideoQuality,
@@ -2209,6 +2211,251 @@ test("0.2.6: never repeats the same (album, query) within the short dedup window
   assert.equal(inflSearches, 1, "a dead in-flight attempt is searched again after the wait window");
   resolverInfl.resolve({ item: trackItemFor(album, 1) });
   assert.equal(inflSearches, 1, "and that new answer is reused, not searched again");
+});
+
+/** Time left on Ether's same-press re-ask (it waits at most 3 s). */
+const SHORT_CALL_MS = 3000;
+
+/** An album resolved from `copies` NZB candidates, ready for host_refused requests. */
+function hostRefusedRig(copies: number) {
+  const album = sampleDiscoveryAlbum();
+  const candidates: SourceCandidate[] = Array.from({ length: copies }, (_, i) => ({
+    title: `Daft Punk - Discovery (2001) [FLAC] Release${i}`,
+    nzbUrl: `https://althub.test/${i}.nzb`,
+    indexer: "altHUB",
+    size: 130_000_000 + i,
+  }));
+  const { env, kvMap, calls } = makeFakeHost({
+    onResolve: (q) => {
+      if (q.kind === "indexer_search") return { candidates };
+      if (q.kind === "release_files") {
+        return {
+          candidates: [
+            {
+              ...q.candidate!,
+              files: album.tracks.map((t, i) => ({
+                index: i,
+                path: `${String(i + 1).padStart(2, "0")} - ${t.title}.flac`,
+                size: 30_000_000,
+              })),
+            },
+          ],
+        };
+      }
+      return { candidates: [] };
+    },
+  });
+  const settings = {
+    qualityPreference: "flac_preferred" as const,
+    newznabCategories: "3000,3010,3040",
+    videoQualityPreference: "uhd_preferred" as const,
+    concertNewznabCategories: "2000,2040,2045,3020,5000",
+    curatedSize: "standard" as const,
+    enrichMusicBrainz: false,
+  };
+  const cache = new KVCache(env);
+  cache.set("album_v2:al-302127", album, 24 * 60 * 60 * 1000);
+  const resolver = new AlbumResolver(
+    env,
+    cache,
+    new MusicCatalog(env, cache, new DeezerClient(env, cache), new MusicBrainzClient(env, cache), settings),
+    settings
+  );
+  const item = trackItemFor(album, 0);
+  const first = resolver.resolve({ item });
+  assert.ok(first.sources.length > 0);
+  calls.length = 0;
+  return { album, item, resolver, cache, kvMap, calls, first, env };
+}
+
+test("host_refused: a copy Ether refused is not served again and another copy of the record answers without a search", () => {
+  const { album, item, resolver, cache, calls, first } = hostRefusedRig(1);
+  const refused = first.sources[0].id;
+  // The record holds a second verified copy (a resolve that verified two releases).
+  const record = cache.get<any>(albumCacheKey(album.id));
+  const second = { ...record.releases[0], releaseId: "nzb:https://althub.test/second.nzb" };
+  cache.set(albumCacheKey(album.id), { ...record, releases: [...record.releases, second] }, 60_000);
+  const res = resolver.resolve({ item, client: { exclude: [refused], host_refused: [refused] } });
+  assert.equal(res.pending, undefined);
+  assert.deepEqual(res.sources.map((s) => s.id), [second.releaseId]);
+  assert.equal(calls.length, 0, "no host call: the other copy was already known");
+});
+
+test("host_refused: an unprobed candidate of the remembered search is still offered, without a new search", () => {
+  const { item, resolver, calls, first } = hostRefusedRig(2);
+  const refused = first.sources[0].id;
+  const res = resolver.resolve({ item, client: { exclude: [refused], host_refused: [refused] } });
+  assert.equal(res.sources.length, 1);
+  assert.notEqual(res.sources[0].id, refused);
+  assert.ok(!calls.some((c) => c.kind === "indexer_search"), "the search memo is reused");
+});
+
+test("host_refused: with no other candidate remembered the answer is empty and nothing is searched", () => {
+  const { album, item, resolver, cache, kvMap, calls, first } = hostRefusedRig(2);
+  const refused = first.sources[0].id;
+  for (const key of Array.from(kvMap.keys())) if (key.startsWith("sq_v2:")) kvMap.delete(key);
+  const record = cache.get(albumCacheKey(album.id));
+  const res = resolver.resolve({ item, client: { exclude: [refused], host_refused: [refused] } }, SHORT_CALL_MS);
+  assert.deepEqual(res.sources, []);
+  assert.equal(res.pending, undefined);
+  assert.equal(calls.length, 0);
+  assert.deepEqual(cache.get(albumCacheKey(album.id)), record);
+});
+
+test("host_refused: a copy served from the recording memo for an album record without the track is refused without wiping the album record", () => {
+  const { album, item, resolver, cache, calls, first } = hostRefusedRig(1);
+  const recItem = { ...item, hints: { ...(item.hints || {}), isrc: "GBDUW0000053" } };
+  const record = cache.get<any>(albumCacheKey(album.id));
+  const refused = first.sources[0].id;
+  cache.set(albumCacheKey("rec-GBDUW0000053"), { ...record, albumId: "rec-GBDUW0000053" }, 60_000);
+  // The album's own record has releases, but none that carries this track.
+  const partial = { ...record, releases: record.releases.map((r: any) => ({ ...r, tracks: {} })) };
+  cache.set(albumCacheKey(album.id), partial, 60_000);
+  const res = resolver.resolve({ item: recItem, client: { exclude: [refused], host_refused: [refused] } }, SHORT_CALL_MS);
+  assert.deepEqual(res.sources, []);
+  assert.equal(res.ttlSec, 30);
+  assert.equal(calls.length, 0);
+  assert.deepEqual(cache.get(albumCacheKey(album.id)), partial, "album record kept");
+});
+
+test("host_refused: a press with time to spare, or no stated deadline, re-resolves as before and never returns the refused copy", () => {
+  for (const budget of [12_000, 3501, undefined]) {
+    const { album, item, resolver, cache, first } = hostRefusedRig(1);
+    const refused = first.sources[0].id;
+    const record = cache.get(albumCacheKey(album.id));
+    const res = resolver.resolve({ item, client: { exclude: [refused], host_refused: [refused] } }, budget);
+    assert.ok(!res.sources.some((s) => s.id === refused), `budget ${budget}`);
+    assert.notDeepEqual(cache.get(albumCacheKey(album.id)), record, `budget ${budget}: the usual re-resolve ran`);
+  }
+});
+
+test("host_refused: a copy the recording memo holds is answered at any budget", () => {
+  const { album, item, resolver, cache, calls, first } = hostRefusedRig(1);
+  const recItem = { ...item, hints: { ...(item.hints || {}), isrc: "GBDUW0000053" } };
+  const refused = first.sources[0].id;
+  const record = cache.get<any>(albumCacheKey(album.id));
+  const other = { ...record.releases[0], releaseId: "nzb:https://althub.test/other.nzb" };
+  cache.set(albumCacheKey("rec-GBDUW0000053"), { ...record, albumId: "rec-GBDUW0000053", releases: [other] }, 60_000);
+  const res = resolver.resolve({ item: recItem, client: { exclude: [refused], host_refused: [refused] } }, 12_000);
+  assert.deepEqual(res.sources.map((s) => s.id), [other.releaseId]);
+  assert.equal(calls.length, 0);
+});
+
+test("X-Ether-Deadline is read as the time left on the call", () => {
+  const now = Date.parse("2026-12-05T12:00:00Z");
+  assert.equal(deadlineBudgetMs({ "X-Ether-Deadline": "2026-12-05T12:00:03Z" }, now), 3000);
+  assert.equal(deadlineBudgetMs({ "x-ether-deadline": "2026-12-05T12:00:03Z" }, now), 3000);
+  assert.equal(deadlineBudgetMs({ "X-Ether-Deadline": "2026-12-05T11:59:00Z" }, now), 0);
+  assert.equal(deadlineBudgetMs({ "X-Ether-Deadline": "soon" }, now), undefined);
+  assert.equal(deadlineBudgetMs({}, now), undefined);
+  assert.equal(deadlineBudgetMs(undefined, now), undefined);
+});
+
+test("host_refused: the resolve route passes the X-Ether-Deadline header to the resolver", () => {
+  const { env, item, cache, album, first } = hostRefusedRig(1);
+  const refused = first.sources[0].id;
+  const handle = createHandler(env);
+  const call = (secondsLeft: number | undefined) =>
+    handle({
+      method: "POST",
+      path: "/ether/v1/kinds/music/resolve",
+      headers: secondsLeft === undefined ? {} : { "X-Ether-Deadline": new Date(env.now() + secondsLeft * 1000).toISOString() },
+      body: { item, client: { exclude: [refused], host_refused: [refused] } },
+    }).body as { sources: unknown[]; ttlSec?: number };
+  const record = new KVCache(env).get(albumCacheKey(album.id), { fresh: true });
+  assert.ok(record);
+  const quick = call(3);
+  assert.deepEqual(quick.sources, []);
+  assert.equal(quick.ttlSec, 30);
+  assert.deepEqual(new KVCache(env).get(albumCacheKey(album.id), { fresh: true }), record, "record kept on the short call");
+  call(12);
+  assert.notDeepEqual(new KVCache(env).get(albumCacheKey(album.id), { fresh: true }), record, "a call with time to spare re-resolves");
+});
+
+test("host_refused: when every known copy was refused the record is kept and the answer is empty at once", () => {
+  const { album, item, resolver, cache, calls, first } = hostRefusedRig(1);
+  assert.equal(first.sources.length, 1);
+  const refused = first.sources[0].id;
+  const record = cache.get(albumCacheKey(album.id));
+  assert.ok(record);
+  const req = { item, client: { exclude: [refused], host_refused: [refused] } };
+  for (let i = 0; i < 3; i++) {
+    const res = resolver.resolve(req, SHORT_CALL_MS);
+    assert.equal(res.pending, undefined, "Ether's re-ask cannot poll");
+    assert.deepEqual(res.sources, []);
+    assert.equal(res.ttlSec, 30);
+  }
+  assert.equal(calls.length, 0, "no search, listing or check on a refused copy");
+  assert.deepEqual(cache.get(albumCacheKey(album.id)), record, "album record kept untouched");
+  // Without the refusal the same copy is still the answer (nothing was forgotten).
+  assert.equal(resolver.resolve({ item }).sources[0].id, refused);
+});
+
+test("host_refused: an exclude without it (the listener asked for another version) still re-resolves", () => {
+  const { album, item, resolver, cache, first } = hostRefusedRig(1);
+  const own = first.sources[0].id;
+  const record = cache.get(albumCacheKey(album.id));
+  const res = resolver.resolve({ item, client: { exclude: [own] } });
+  assert.deepEqual(res.sources, []);
+  assert.notDeepEqual(cache.get(albumCacheKey(album.id)), record, "the record was dropped and resolved again");
+});
+
+test("host_refused: the listener's own exclusions emptying the record keep the usual re-resolve", () => {
+  const { album, item, resolver, cache, first } = hostRefusedRig(1);
+  const own = first.sources[0].id;
+  const record = cache.get(albumCacheKey(album.id));
+  // Ether refused some other copy; the only copy of this track is excluded by the listener.
+  const res = resolver.resolve({ item, client: { exclude: [own, "nzb:https://elsewhere.test/x.nzb"], host_refused: ["nzb:https://elsewhere.test/x.nzb"] } }, SHORT_CALL_MS);
+  assert.deepEqual(res.sources, []);
+  assert.notDeepEqual(cache.get(albumCacheKey(album.id)), record, "the record was dropped and resolved again");
+});
+
+test("host_refused: a malformed value is ignored like an old host", () => {
+  const { album, item, resolver, cache, first } = hostRefusedRig(1);
+  const own = first.sources[0].id;
+  const record = cache.get(albumCacheKey(album.id));
+  const client = { exclude: [own], host_refused: own } as unknown as KindResolveRequest["client"];
+  resolver.resolve({ item, client });
+  assert.notDeepEqual(cache.get(albumCacheKey(album.id)), record);
+});
+
+test("host_refused: another copy of the same recording held in memory answers when the album's copy was refused", () => {
+  const { album, item, resolver, cache, calls, first } = hostRefusedRig(1);
+  const recItem = { ...item, hints: { ...(item.hints || {}), isrc: "GBDUW0000053" } };
+  const refused = first.sources[0].id;
+  const record = cache.get<any>(albumCacheKey(album.id));
+  const other = { ...record.releases[0], releaseId: "nzb:https://althub.test/other.nzb" };
+  cache.set(albumCacheKey("rec-GBDUW0000053"), { ...record, albumId: "rec-GBDUW0000053", releases: [other] }, 60_000);
+  const res = resolver.resolve({ item: recItem, client: { exclude: [refused], host_refused: [refused] } }, SHORT_CALL_MS);
+  assert.equal(res.sources.length, 1);
+  assert.equal(res.sources[0].id, "nzb:https://althub.test/other.nzb");
+  assert.equal(res.ttlSec, 3600);
+  assert.equal(calls.length, 0);
+  assert.deepEqual(cache.get(albumCacheKey(album.id)), record, "album record kept");
+  // Both copies refused: empty, and the recording memo is kept too.
+  const both = resolver.resolve({ item: recItem, client: { exclude: [refused, other.releaseId], host_refused: [refused, other.releaseId] } }, SHORT_CALL_MS);
+  assert.deepEqual(both.sources, []);
+  assert.equal(both.pending, undefined);
+  assert.equal(calls.length, 0);
+  assert.ok(cache.get(albumCacheKey("rec-GBDUW0000053")), "recording memo kept");
+});
+
+test("host_refused: a copy answered through a negative album record and then refused answers empty and keeps the memo", () => {
+  const { album, item, resolver, cache, calls, first } = hostRefusedRig(1);
+  const recItem = { ...item, hints: { ...(item.hints || {}), isrc: "GBDUW0000053" } };
+  const record = cache.get<any>(albumCacheKey(album.id));
+  const now = record.resolvedAt;
+  cache.set(albumCacheKey(album.id), { albumId: album.id, resolvedAt: now, expiresAt: now + 60_000, releases: [], negative: true, completedSearch: true }, 60_000);
+  cache.set(albumCacheKey("rec-GBDUW0000053"), { ...record, albumId: "rec-GBDUW0000053" }, 60_000);
+  const refused = first.sources[0].id;
+  const served = resolver.resolve({ item: recItem });
+  assert.equal(served.sources[0]?.id, refused, "served from the recording memo");
+  const res = resolver.resolve({ item: recItem, client: { exclude: [refused], host_refused: [refused] } }, SHORT_CALL_MS);
+  assert.deepEqual(res.sources, []);
+  assert.equal(res.pending, undefined);
+  assert.equal(res.ttlSec, 30);
+  assert.equal(calls.length, 0);
+  assert.ok(cache.get(albumCacheKey("rec-GBDUW0000053")), "recording memo kept");
 });
 
 test("an indexer that cannot search audio does not keep an answered miss pending", () => {
