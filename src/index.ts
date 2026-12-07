@@ -14,8 +14,9 @@ import { LrclibClient } from "./lrclib.ts";
 import { MusicCatalog } from "./catalog.ts";
 import { AlbumResolver } from "./resolver.ts";
 import { SUBSONIC_PREFIX, SubsonicAdapter, hostedSubsonicHost, setServerVersion } from "./subsonic.ts";
+import { QobuzSource } from "./qobuz.ts";
 
-export const PLUGIN_VERSION = "0.3.0";
+export const PLUGIN_VERSION = "0.4.0";
 setServerVersion(PLUGIN_VERSION);
 
 function parseBody(req: EtherRequest): Record<string, any> {
@@ -41,7 +42,8 @@ function queryParam(req: EtherRequest, key: string): string {
 export function createHandler(env?: HostEnv, subsonicHost?: () => import("./subsonic.ts").SubsonicHost) {
   return function handleRequest(req: EtherRequest): EtherResponse {
     const host = env || defaultHostEnv();
-    const settings = readSettings(host, req.settings);
+    const rawSettings = req.settings && Object.keys(req.settings).length ? req.settings : host.settings.get();
+    const settings = readSettings(host, rawSettings);
     const cache = new KVCache(host);
     const path = String(req.path || "");
     const isBackgroundSync =
@@ -50,7 +52,8 @@ export function createHandler(env?: HostEnv, subsonicHost?: () => import("./subs
     const mb = new MusicBrainzClient(host, cache);
     const lrc = new LrclibClient(host, cache);
     const catalog = new MusicCatalog(host, cache, dz, mb, settings);
-    const resolver = new AlbumResolver(host, cache, catalog, settings);
+    const qobuz = new QobuzSource(host, rawSettings);
+    const resolver = new AlbumResolver(host, cache, catalog, settings, qobuz);
 
     const body = parseBody(req);
 
@@ -58,6 +61,9 @@ export function createHandler(env?: HostEnv, subsonicHost?: () => import("./subs
       // Health, configure, and test routes (EPP/1)
       if (path === "/health" || path === "/ether/health") {
         return { status: 200, body: { ok: true, status: "ok", plugin: "ether.music", version: PLUGIN_VERSION } };
+      }
+      if (path === "/ether/v1/setup/test-qobuz" || path === "/ether/v1/setup/test-qobuz-token") {
+        return { status: 200, body: qobuz.testConnection(path.endsWith("-token") ? "token" : "password") };
       }
       if (path === "/ether/test") {
         const startMs = host.now();

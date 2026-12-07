@@ -179,6 +179,7 @@ export interface PlayableSource {
   size?: number;
   durationSec?: number;
   url?: string;
+  expiresAt?: number;
   headers?: Record<string, string>;
   release?: ReleaseHint;
 }
@@ -187,6 +188,7 @@ export interface KindResolveRequest {
   libraryKey?: string;
   item: KindItem;
   partIndex?: number;
+  source?: string;
   client?: {
     exclude?: string[];
     [key: string]: unknown;
@@ -239,6 +241,10 @@ export interface HostEnv {
   http: {
     fetch: (req: HttpFetchRequest) => HttpFetchResponse;
   };
+  secret?: {
+    get: (key: string) => string;
+    set: (key: string, value: string, ttlSec: number) => void;
+  };
   settings: {
     get: () => Record<string, unknown>;
   };
@@ -254,12 +260,14 @@ export interface HostEnv {
   };
 }
 
+export type QobuzQuality = "best" | "cd" | "mp3";
 export type QualityPreference = "flac_preferred" | "lossless_only" | "high_bitrate";
 export type VideoQualityPreference = "uhd_preferred" | "1080p_preferred" | "balanced";
 export type CuratedSize = "compact" | "standard" | "large";
 export type ReleaseType = "album" | "ep" | "single" | "live" | "compilation";
 
 export interface PluginSettings {
+  qobuzQuality?: QobuzQuality;
   qualityPreference: QualityPreference;
   newznabCategories: string;
   videoQualityPreference: VideoQualityPreference;

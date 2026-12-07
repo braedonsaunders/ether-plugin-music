@@ -1,7 +1,7 @@
 {
   "id": "ether.music",
   "name": "Music",
-  "version": "0.3.3",
+  "version": "0.4.0",
   "description": "Curated music discovery, live catalogue search across artists, albums, tracks and video concerts, playback through your Ether indexers and debrid sources, and a Subsonic / OpenSubsonic server for Symfonium, Feishin, Amperfy, Substreamer and other Subsonic apps.",
   "ether": {
     "protocol": 1,
@@ -33,7 +33,17 @@
         "coverartarchive.org",
         "*.archive.org",
         "lrclib.net",
-        "v3.sg.media-imdb.com"
+        "v3.sg.media-imdb.com",
+        "www.qobuz.com",
+        "play.qobuz.com",
+        "streaming-qobuz-std.akamaized.net"
+      ],
+      "secrets": [
+        "qobuzEmail",
+        "qobuzPassword",
+        "qobuzToken",
+        "qobuzApp",
+        "qobuzSession"
       ]
     },
     "settings": {
@@ -119,6 +129,47 @@
           "title": "Enrich releases with MusicBrainz",
           "description": "Look up canonical MusicBrainz release types, MBIDs and Cover Art Archive art (rate limited to 1 request/second).",
           "default": true
+        },
+        "qobuzQuality": {
+          "type": "string",
+          "kind": "select",
+          "title": "Qobuz sound quality",
+          "enum": [
+            "best",
+            "cd",
+            "mp3"
+          ],
+          "default": "best",
+          "options": [
+            {
+              "value": "best",
+              "label": "Best available (up to 24-bit hi-res)"
+            },
+            {
+              "value": "cd",
+              "label": "CD quality (16-bit FLAC)"
+            },
+            {
+              "value": "mp3",
+              "label": "MP3 (320 kbps)"
+            }
+          ]
+        },
+        "qobuzEmail": {
+          "type": "string",
+          "kind": "secret",
+          "title": "Qobuz email"
+        },
+        "qobuzPassword": {
+          "type": "string",
+          "kind": "secret",
+          "title": "Qobuz password"
+        },
+        "qobuzToken": {
+          "type": "string",
+          "kind": "secret",
+          "title": "Qobuz sign-in token",
+          "description": "Sign in at play.qobuz.com. In your browser’s Network tab, copy the X-User-Auth-Token value from a Qobuz request."
         }
       }
     },
@@ -781,6 +832,37 @@
             "/rest/search2",
             "/rest/search3"
           ]
+        }
+      ],
+      "integrations": [
+        {
+          "key": "qobuz-token",
+          "role": "enrichment",
+          "label": "Qobuz · Sign-in token",
+          "description": "Play music with your Qobuz subscription. Use this option if you sign in with Google or Apple.",
+          "logo": "assets/qobuz.svg",
+          "mediaKinds": [
+            "music"
+          ],
+          "requiredFields": [
+            "qobuzToken"
+          ],
+          "testRoute": "/ether/v1/setup/test-qobuz-token"
+        },
+        {
+          "key": "qobuz",
+          "role": "enrichment",
+          "label": "Qobuz · Email and password",
+          "description": "Play music with your Qobuz subscription using your Qobuz email and password.",
+          "logo": "assets/qobuz.svg",
+          "mediaKinds": [
+            "music"
+          ],
+          "requiredFields": [
+            "qobuzEmail",
+            "qobuzPassword"
+          ],
+          "testRoute": "/ether/v1/setup/test-qobuz"
         }
       ]
     }

@@ -1,0 +1,25 @@
+{
+  "cases": [
+    {
+      "name": "Music 0.4.0",
+      "method": "GET",
+      "path": "/ether/health",
+      "wantStatus": 200,
+      "wantFields": { "version": "0.4.0" }
+    },
+    {
+      "name": "Qobuz sign-in token setup uses the offline test route",
+      "method": "POST",
+      "path": "/ether/v1/setup/test-qobuz-token",
+      "wantStatus": 200,
+      "wantFields": { "ok": false, "message": "Could not connect to Qobuz. Try again." }
+    },
+    {
+      "name": "Qobuz password setup uses the offline test route",
+      "method": "POST",
+      "path": "/ether/v1/setup/test-qobuz",
+      "wantStatus": 200,
+      "wantFields": { "ok": false, "message": "Could not connect to Qobuz. Try again." }
+    }
+  ]
+}
