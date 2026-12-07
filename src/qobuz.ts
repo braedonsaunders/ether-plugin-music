@@ -255,23 +255,20 @@ export class QobuzSource {
     return data as T;
   }
 
-  private withAccount<T>(operation: (app: AppCredentials, token: string) => T, mode?: "password" | "token"): T | undefined {
+  private withAccount<T>(operation: (app: AppCredentials, token: string) => T, test = false): T | undefined {
     const secrets = this.env.secret;
-    if (!secrets) return;
-    const suppliedToken = mode === "password" || (!mode && this.settings["integration.qobuz-token.enabled"] === false)
-      ? "" : secrets.get("qobuzToken").trim();
-    const passwordEnabled = mode === "password" || (!mode && this.settings["integration.qobuz.enabled"] !== false);
-    const email = passwordEnabled && !suppliedToken ? secrets.get("qobuzEmail").trim() : "";
+    if (!secrets || (!test && this.settings["integration.qobuz.enabled"] === false)) return;
+    const suppliedToken = secrets.get("qobuzToken").trim();
+    const email = suppliedToken ? "" : secrets.get("qobuzEmail").trim();
     const password = email ? secrets.get("qobuzPassword") : "";
     if (!suppliedToken && (!email || !password)) return;
-    const integration = suppliedToken ? "qobuz-token" : "qobuz";
     // Bind the derived session to the current sign-in fields and app ID. This value stays sealed.
     const binding = password ? md5(JSON.stringify([email, password])) : "";
     for (const refresh of [false, true]) {
       try {
         const app = this.app(refresh);
         let token = suppliedToken;
-        if (!token && !refresh && !mode) {
+        if (!token && !refresh && !test) {
           try {
             const cached = JSON.parse(secrets.get(SESSION_CACHE) || "null");
             if (cached?.binding === binding && cached.appId === app.id) token = text(cached.token);
@@ -286,11 +283,11 @@ export class QobuzSource {
           secrets.set(SESSION_CACHE, JSON.stringify({ binding, appId: app.id, token }), 3600);
         }
         const result = operation(app, token);
-        this.recordHealth(integration, "ok");
+        this.recordHealth("ok");
         return result;
       } catch (error) {
         if (!(error instanceof ApiError) || !error.refreshable) throw error;
-        if (error.authRejected) this.recordHealth(integration, "error");
+        if (error.authRejected) this.recordHealth("error");
         if (refresh) throw error;
         secrets.set(APP_CACHE, "", 0);
         if (!suppliedToken) secrets.set(SESSION_CACHE, "", 0);
@@ -298,8 +295,8 @@ export class QobuzSource {
     }
   }
 
-  private recordHealth(integration: string, health: "ok" | "error"): void {
-    const key = `integration.${integration}.status`;
+  private recordHealth(health: "ok" | "error"): void {
+    const key = "integration.qobuz.status";
     const value = JSON.stringify({ health });
     try {
       if (this.env.kv.get(key) !== value) this.env.kv.put(key, value);
@@ -308,16 +305,16 @@ export class QobuzSource {
     }
   }
 
-  testConnection(mode: "password" | "token"): { ok: boolean; message: string } {
+  testConnection(): { ok: boolean; message: string } {
     this.deadline = this.env.now() + 4500;
     try {
       const ok = this.withAccount((app, token) => {
         const result = this.api<{ id?: number }>("user/get", app, token, { user_id: "me" });
         if (!(Number(result?.id) > 0)) throw new ApiError(401, "");
         return true;
-      }, mode);
+      }, true);
       if (ok) return { ok: true, message: "Connected to Qobuz" };
-      return { ok: false, message: "Sign in again" };
+      return { ok: false, message: "Enter a Qobuz sign-in token or your email and password." };
     } catch (error) {
       rethrowHostFault(error);
       const rejected = error instanceof ApiError && error.authRejected;

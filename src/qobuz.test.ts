@@ -22,8 +22,7 @@ const refreshedApp = "222222222";
 const oldSeed = "old-test-signing-material";
 const newSeed = "new-test-signing-material";
 const hash = (s: string) => createHash("md5").update(s).digest("hex");
-const loginPath = "/ether/v1/setup/test-qobuz";
-const tokenPath = loginPath + "-token";
+const setupPath = "/ether/v1/setup/test-qobuz";
 const ok = (data: unknown) => ({ status: 200, body: JSON.stringify(data) });
 const fail = (status: number, message: string) => ({ status, body: JSON.stringify({ status: "error", message }) });
 
@@ -226,15 +225,18 @@ test("rediscovers rotated app IDs and signing secrets without keeping credential
 
 test("tests the token directly and signals rejected tokens while playback falls back", () => {
   const f = fixtureHost();
-  assert.equal((f.handle({ method: "POST", path: tokenPath }).body as { ok: boolean }).ok, true);
+  f.secrets.set("qobuzEmail", "fixture@example.invalid");
+  f.secrets.set("qobuzPassword", "fixture-password");
+  f.settings["integration.qobuz-token.enabled"] = false;
+  assert.equal((f.handle({ method: "POST", path: setupPath }).body as { ok: boolean }).ok, true);
   assert.equal(f.calls.some(({ url }) => url.includes("/user/login")), false);
   f.options.rejectToken = true;
   assert.deepEqual(f.resolve().sources, []);
-  assert.deepEqual(JSON.parse(f.kv.get("integration.qobuz-token.status")!), { health: "error" });
-  assert.deepEqual(f.handle({ method: "POST", path: tokenPath }).body, { ok: false, message: "Sign in again" });
+  assert.deepEqual(JSON.parse(f.kv.get("integration.qobuz.status")!), { health: "error" });
+  assert.deepEqual(f.handle({ method: "POST", path: setupPath }).body, { ok: false, message: "Sign in again" });
   f.options.rejectToken = false;
   assert.equal(f.resolve().sources[0]?.id, "qobuz");
-  assert.deepEqual(JSON.parse(f.kv.get("integration.qobuz-token.status")!), { health: "ok" });
+  assert.deepEqual(JSON.parse(f.kv.get("integration.qobuz.status")!), { health: "ok" });
 });
 
 test("caches the derived session as a TTL secret and renews it after rejection or password changes", () => {
@@ -242,7 +244,7 @@ test("caches the derived session as a TTL secret and renews it after rejection o
   f.secrets.delete("qobuzToken");
   f.secrets.set("qobuzEmail", "fixture@example.invalid");
   f.secrets.set("qobuzPassword", "tést password");
-  assert.deepEqual(f.handle({ method: "POST", path: loginPath }).body, { ok: true, message: "Connected to Qobuz" });
+  assert.deepEqual(f.handle({ method: "POST", path: setupPath }).body, { ok: true, message: "Connected to Qobuz" });
   assert.equal(f.resolve().sources[0]?.id, "qobuz");
   const logins = () => f.calls.filter(({ url }) => url.endsWith("/user/login")).length;
   assert.equal(logins(), 1);
@@ -254,4 +256,20 @@ test("caches the derived session as a TTL secret and renews it after rejection o
   assert.equal(logins(), 3);
   assert.ok(f.secrets.get("qobuzSession")?.includes("fixture-new-session"));
   assert.ok([...f.kv.values()].every((v) => !/fixture-(?:new-)?session|example.invalid|password/.test(v)));
+});
+
+test("the unified connection test explains missing credentials and works with playback turned off", () => {
+  const f = fixtureHost();
+  f.secrets.delete("qobuzToken");
+  f.secrets.set("qobuzEmail", "fixture@example.invalid");
+  const request = { method: "POST", path: setupPath };
+  assert.deepEqual(f.handle(request).body, {
+    ok: false, message: "Enter a Qobuz sign-in token or your email and password.",
+  });
+  assert.equal(f.calls.length, 0);
+  f.settings["integration.qobuz.enabled"] = false;
+  f.secrets.set("qobuzToken", "fixture-owner-token");
+  assert.deepEqual(f.resolve().sources, []);
+  assert.equal(f.calls.some(({ url }) => new URL(url).hostname.endsWith(".qobuz.com")), false);
+  assert.deepEqual(f.handle(request).body, { ok: true, message: "Connected to Qobuz" });
 });

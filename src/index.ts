@@ -62,8 +62,8 @@ export function createHandler(env?: HostEnv, subsonicHost?: () => import("./subs
       if (path === "/health" || path === "/ether/health") {
         return { status: 200, body: { ok: true, status: "ok", plugin: "ether.music", version: PLUGIN_VERSION } };
       }
-      if (path === "/ether/v1/setup/test-qobuz" || path === "/ether/v1/setup/test-qobuz-token") {
-        return { status: 200, body: qobuz.testConnection(path.endsWith("-token") ? "token" : "password") };
+      if (path === "/ether/v1/setup/test-qobuz") {
+        return { status: 200, body: qobuz.testConnection() };
       }
       if (path === "/ether/test") {
         const startMs = host.now();

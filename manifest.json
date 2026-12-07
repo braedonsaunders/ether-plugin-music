@@ -169,7 +169,7 @@
           "type": "string",
           "kind": "secret",
           "title": "Qobuz sign-in token",
-          "description": "Sign in at play.qobuz.com. In your browser’s Network tab, copy the X-User-Auth-Token value from a Qobuz request."
+          "description": "Use this if you sign in with Google. At play.qobuz.com, open your browser’s Network tab and copy X-User-Auth-Token from a Qobuz request."
         }
       }
     },
@@ -836,32 +836,22 @@
       ],
       "integrations": [
         {
-          "key": "qobuz-token",
-          "role": "enrichment",
-          "label": "Qobuz · Sign-in token",
-          "description": "Play music with your Qobuz subscription. Use this option if you sign in with Google or Apple.",
-          "logo": "assets/qobuz.svg",
-          "mediaKinds": [
-            "music"
-          ],
-          "requiredFields": [
-            "qobuzToken"
-          ],
-          "testRoute": "/ether/v1/setup/test-qobuz-token"
-        },
-        {
           "key": "qobuz",
           "role": "enrichment",
-          "label": "Qobuz · Email and password",
-          "description": "Play music with your Qobuz subscription using your Qobuz email and password.",
+          "label": "Qobuz",
+          "description": "Play music with your Qobuz subscription.",
           "logo": "assets/qobuz.svg",
           "mediaKinds": [
             "music"
           ],
-          "requiredFields": [
+          "requiredFields": [],
+          "settings": [
+            "qobuzToken",
             "qobuzEmail",
-            "qobuzPassword"
+            "qobuzPassword",
+            "qobuzQuality"
           ],
+          "defaultEnabled": true,
           "testRoute": "/ether/v1/setup/test-qobuz"
         }
       ]
