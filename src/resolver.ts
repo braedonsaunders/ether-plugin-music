@@ -23,6 +23,7 @@ import type {
 } from "./types.ts";
 import { KVCache, HOUR_MS, rethrowHostFault } from "./kv.ts";
 import { MusicCatalog, parseNumericId, albumExternalId, recordingOf } from "./catalog.ts";
+import type { QobuzSource } from "./qobuz.ts";
 import type { MBRecordingRelease } from "./musicbrainz.ts";
 import { getCuratedConcertById, type CuratedConcert } from "./concerts.ts";
 import {
@@ -1161,12 +1162,14 @@ export class AlbumResolver {
   private cache: KVCache;
   private catalog: MusicCatalog;
   private settings: PluginSettings;
+  private qobuz?: QobuzSource;
 
-  constructor(env: HostEnv, cache: KVCache, catalog: MusicCatalog, settings: PluginSettings) {
+  constructor(env: HostEnv, cache: KVCache, catalog: MusicCatalog, settings: PluginSettings, qobuz?: QobuzSource) {
     this.env = env;
     this.cache = cache;
     this.catalog = catalog;
     this.settings = settings;
+    this.qobuz = qobuz;
   }
 
   /**
@@ -1184,13 +1187,18 @@ export class AlbumResolver {
       return this.resolveConcert(req);
     }
 
-    const hints = (item.hints || {}) as Record<string, unknown>;
-    const albumId = String(item.parentId || hints.albumId || "");
-    if (!albumId) return { sources: [] };
-
     const excluded = new Set(
       (Array.isArray(req.client?.exclude) ? req.client!.exclude : []).map((s) => String(s))
     );
+    const skipQobuz = excluded.delete("qobuz");
+    if (!skipQobuz && item.level === "track" && (!req.source || req.source === "qobuz")) {
+      const source = this.qobuz?.resolve(item, this.settings.qobuzQuality ?? "best");
+      if (source) return { sources: [source] };
+    }
+
+    const hints = (item.hints || {}) as Record<string, unknown>;
+    const albumId = String(item.parentId || hints.albumId || "");
+    if (!albumId) return { sources: [] };
 
     const cached = this.cachedAlbum(albumId);
     if (cached) {

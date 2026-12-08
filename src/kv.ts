@@ -82,6 +82,17 @@ export function defaultHostEnv(): HostEnv {
     http: {
       fetch: (req) => g.http.fetch(req),
     },
+    secret: g.secret?.set ? {
+      get: (key) => {
+        try {
+          return String(g.secret.get(key) || "");
+        } catch (error) {
+          if (error instanceof Error && /is not saved/i.test(error.message)) return "";
+          throw error;
+        }
+      },
+      set: (key, value, ttlSec) => { g.secret.set(key, value, ttlSec); },
+    } : undefined,
     settings: {
       get: () => {
         try { return g.settings.get() || {}; } catch { return {}; }
@@ -112,6 +123,7 @@ export function readSettings(env: HostEnv, reqSettings?: Record<string, unknown>
     "2000,2040,2045,3020,5000";
   const enrichMusicBrainz = base?.enrichMusicBrainz !== false;
   return {
+    qobuzQuality: base?.qobuzQuality === "cd" || base?.qobuzQuality === "mp3" ? base.qobuzQuality : "best",
     qualityPreference,
     newznabCategories: cats,
     videoQualityPreference,

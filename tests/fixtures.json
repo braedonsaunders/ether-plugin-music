@@ -1,0 +1,22 @@
+{
+  "cases": [
+    {
+      "name": "Music 0.4.1",
+      "method": "GET",
+      "path": "/ether/health",
+      "wantStatus": 200,
+      "wantFields": {
+        "version": "0.4.1"
+      }
+    },
+    {
+      "name": "Qobuz uses the offline connection test route",
+      "method": "POST",
+      "path": "/ether/v1/setup/test-qobuz",
+      "wantStatus": 200,
+      "wantFields": {
+        "ok": false
+      }
+    }
+  ]
+}

@@ -1,0 +1,127 @@
+{
+  "album": {
+    "id": "0634904080853",
+    "title": "Com Lag: 2+2=5",
+    "upc": "0634904080853",
+    "streamable": true,
+    "tracks": {
+      "items": [
+        {
+          "id": 34202904,
+          "title": "2 + 2 = 5",
+          "version": "Live at Earls Court",
+          "isrc": "GBAYE0400331",
+          "duration": 215,
+          "track_number": 1,
+          "media_number": 1,
+          "streamable": true,
+          "parental_warning": false,
+          "performer": {
+            "name": "Radiohead"
+          }
+        }
+      ]
+    }
+  },
+  "tracks": {
+    "items": [
+      {
+        "id": 13176083,
+        "title": "So What",
+        "version": null,
+        "isrc": "USSM15900113",
+        "duration": 547,
+        "track_number": 1,
+        "media_number": 1,
+        "streamable": true,
+        "parental_warning": false,
+        "performer": {
+          "name": "Miles Davis"
+        },
+        "album": {
+          "id": "5099749522428",
+          "title": "Kind Of Blue",
+          "upc": "5099749522428",
+          "version": null
+        }
+      },
+      {
+        "id": 20273753,
+        "title": "So What",
+        "version": "Mono Version",
+        "isrc": "USSM11304993",
+        "duration": 547,
+        "track_number": 1,
+        "media_number": 1,
+        "streamable": true,
+        "parental_warning": false,
+        "performer": {
+          "name": "Miles Davis"
+        },
+        "album": {
+          "id": "0886444350747",
+          "title": "Kind of Blue (Mono)",
+          "upc": "0886444350747",
+          "version": "Mono Version"
+        }
+      }
+    ]
+  },
+  "files": {
+    "20273753-27": {
+      "track_id": 20273753,
+      "duration": 547,
+      "format_id": 7,
+      "mime_type": "audio/flac",
+      "restrictions": [
+        {
+          "code": "FormatRestrictedByFormatAvailability"
+        }
+      ],
+      "sampling_rate": 96,
+      "bit_depth": 24,
+      "url": "https://streaming-qobuz-std.akamaized.net/file?fixture=redacted"
+    },
+    "20273753-6": {
+      "track_id": 20273753,
+      "duration": 547,
+      "format_id": 6,
+      "mime_type": "audio/flac",
+      "sampling_rate": 44.1,
+      "bit_depth": 16,
+      "url": "https://streaming-qobuz-std.akamaized.net/file?fixture=redacted"
+    },
+    "20273753-5": {
+      "track_id": 20273753,
+      "duration": 547,
+      "format_id": 5,
+      "mime_type": "audio/mpeg",
+      "sampling_rate": 44.1,
+      "bit_depth": 16,
+      "url": "https://streaming-qobuz-std.akamaized.net/file?fixture=redacted"
+    },
+    "34202904-27": {
+      "track_id": 34202904,
+      "duration": 215,
+      "format_id": 6,
+      "mime_type": "audio/flac",
+      "restrictions": [
+        {
+          "code": "FormatRestrictedByFormatAvailability"
+        }
+      ],
+      "sampling_rate": 44.1,
+      "bit_depth": 16,
+      "url": "https://streaming-qobuz-std.akamaized.net/file?fixture=redacted"
+    },
+    "34202904-6": {
+      "track_id": 34202904,
+      "duration": 215,
+      "format_id": 6,
+      "mime_type": "audio/flac",
+      "sampling_rate": 44.1,
+      "bit_depth": 16,
+      "url": "https://streaming-qobuz-std.akamaized.net/file?fixture=redacted"
+    }
+  }
+}
