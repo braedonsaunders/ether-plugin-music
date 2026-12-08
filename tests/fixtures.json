@@ -15,8 +15,7 @@
       "path": "/ether/v1/setup/test-qobuz",
       "wantStatus": 200,
       "wantFields": {
-        "ok": false,
-        "message": "Could not connect to Qobuz. Try again."
+        "ok": false
       }
     }
   ]

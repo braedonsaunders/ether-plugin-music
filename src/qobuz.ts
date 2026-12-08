@@ -114,6 +114,20 @@ export function parseAppCredentials(bundle: string): AppCredentials {
   return { id, secrets: [...secrets] };
 }
 
+// A short, secret-free reason for the setup test.
+function failureReason(error: unknown): string {
+  if (error instanceof ApiError) {
+    const said = error.message.replace(/\s+/g, " ").trim().slice(0, 160);
+    return said ? `Qobuz replied "${said}" (${error.status}).` : `Qobuz replied with status ${error.status}.`;
+  }
+  const message = error instanceof Error ? error.message : String(error);
+  if (/timed out|expired/i.test(message)) return "Qobuz took too long to answer. Try again.";
+  if (/credentials unavailable|bundle unavailable|player unavailable/i.test(message)) {
+    return "couldn't read the Qobuz web player. Qobuz may have changed it; update the Music plugin.";
+  }
+  return message.slice(0, 160) || "unknown error.";
+}
+
 function text(value: unknown): string {
   return typeof value === "string" ? value.trim() : "";
 }
@@ -202,8 +216,8 @@ export class QobuzSource {
     this.settings = settings;
   }
 
-  private fetch(url: string, request: { method?: string; body?: string; headers?: Record<string, string> } = {}) {
-    const timeoutMs = Math.min(this.deadline - this.env.now(), 1500);
+  private fetch(url: string, request: { method?: string; body?: string; headers?: Record<string, string> } = {}, capMs = 1500) {
+    const timeoutMs = Math.min(this.deadline - this.env.now(), capMs);
     if (timeoutMs < 50) throw new Error("Qobuz lookup expired");
     try {
       return this.env.http.fetch({ url, ...request, timeoutMs });
@@ -217,7 +231,8 @@ export class QobuzSource {
   }
 
   private playerResource(path: string): string {
-    const response = this.fetch(WEB + path);
+    // The player bundle is several megabytes; give it the rest of the deadline.
+    const response = this.fetch(WEB + path, {}, 10000);
     if (response.status !== 200) throw new Error("Qobuz player unavailable");
     return response.body;
   }
@@ -236,7 +251,7 @@ export class QobuzSource {
     )?.[1];
     if (!path) throw new Error("Qobuz player bundle unavailable");
     const app = parseAppCredentials(this.playerResource(path));
-    secrets.set(APP_CACHE, JSON.stringify(app), 6 * 3600);
+    secrets.set(APP_CACHE, JSON.stringify(app), 30 * 24 * 3600);
     return app;
   }
 
@@ -305,8 +320,22 @@ export class QobuzSource {
     }
   }
 
+  /** Fetch player credentials when they are missing, inside the health route's budget. */
+  warm(): void {
+    const secrets = this.env.secret;
+    if (!secrets || this.settings["integration.qobuz.enabled"] === false) return;
+    try {
+      if (secrets.get(APP_CACHE)) return;
+      if (!secrets.get("qobuzToken").trim() && !secrets.get("qobuzEmail").trim()) return;
+      this.deadline = this.env.now() + 4000;
+      this.app(true);
+    } catch (error) {
+      rethrowHostFault(error);
+    }
+  }
+
   testConnection(): { ok: boolean; message: string } {
-    this.deadline = this.env.now() + 4500;
+    this.deadline = this.env.now() + 15000;
     try {
       const ok = this.withAccount((app, token) => {
         const result = this.api<{ id?: number }>("user/get", app, token, { user_id: "me" });
@@ -317,8 +346,10 @@ export class QobuzSource {
       return { ok: false, message: "Enter a Qobuz sign-in token or your email and password." };
     } catch (error) {
       rethrowHostFault(error);
-      const rejected = error instanceof ApiError && error.authRejected;
-      return { ok: false, message: rejected ? "Sign in again" : "Could not connect to Qobuz. Try again." };
+      if (error instanceof ApiError && error.authRejected) {
+        return { ok: false, message: "Qobuz didn't accept this sign-in. Copy a fresh token and try again." };
+      }
+      return { ok: false, message: `Could not connect to Qobuz: ${failureReason(error)}` };
     }
   }
 

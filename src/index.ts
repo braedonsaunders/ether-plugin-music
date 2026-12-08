@@ -16,7 +16,7 @@ import { AlbumResolver } from "./resolver.ts";
 import { SUBSONIC_PREFIX, SubsonicAdapter, hostedSubsonicHost, setServerVersion } from "./subsonic.ts";
 import { QobuzSource } from "./qobuz.ts";
 
-export const PLUGIN_VERSION = "0.4.0";
+export const PLUGIN_VERSION = "0.4.1";
 setServerVersion(PLUGIN_VERSION);
 
 function parseBody(req: EtherRequest): Record<string, any> {
@@ -60,6 +60,9 @@ export function createHandler(env?: HostEnv, subsonicHost?: () => import("./subs
     try {
       // Health, configure, and test routes (EPP/1)
       if (path === "/health" || path === "/ether/health") {
+        // Playback has under two seconds for Qobuz, too little to download the
+        // player bundle. Health has five, so refresh missing credentials here.
+        qobuz.warm();
         return { status: 200, body: { ok: true, status: "ok", plugin: "ether.music", version: PLUGIN_VERSION } };
       }
       if (path === "/ether/v1/setup/test-qobuz") {

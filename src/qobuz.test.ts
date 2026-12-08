@@ -233,7 +233,7 @@ test("tests the token directly and signals rejected tokens while playback falls 
   f.options.rejectToken = true;
   assert.deepEqual(f.resolve().sources, []);
   assert.deepEqual(JSON.parse(f.kv.get("integration.qobuz.status")!), { health: "error" });
-  assert.deepEqual(f.handle({ method: "POST", path: setupPath }).body, { ok: false, message: "Sign in again" });
+  assert.deepEqual(f.handle({ method: "POST", path: setupPath }).body, { ok: false, message: "Qobuz didn't accept this sign-in. Copy a fresh token and try again." });
   f.options.rejectToken = false;
   assert.equal(f.resolve().sources[0]?.id, "qobuz");
   assert.deepEqual(JSON.parse(f.kv.get("integration.qobuz.status")!), { health: "ok" });
