@@ -1,12 +1,12 @@
 {
   "cases": [
     {
-      "name": "Music 0.4.0",
+      "name": "Music 0.4.1",
       "method": "GET",
       "path": "/ether/health",
       "wantStatus": 200,
       "wantFields": {
-        "version": "0.4.0"
+        "version": "0.4.1"
       }
     },
     {

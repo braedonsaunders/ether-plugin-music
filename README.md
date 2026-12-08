@@ -8,7 +8,7 @@ Install it from **Plugins › Marketplace** in Ether.
 
 Sign in with your Qobuz subscription to play in lossless and hi-res. Anything Qobuz cannot play goes through your other sources.
 
-In Ether 0.3.30 or later, open **Integrations › Qobuz**. Use a sign-in token if you sign in with Google or Apple. Sign in at [play.qobuz.com](https://play.qobuz.com), open your browser's developer tools, and reload with the **Network** tab open. Open a Qobuz API request and copy the value of **X-User-Auth-Token** from **Request Headers** into the integration. Keep the token private. If Ether shows **Needs attention** and the connection test fails, sign in again and paste a fresh token.
+In Ether 0.3.33 or later, open **Integrations › Qobuz**. Use a sign-in token if you sign in with Google or Apple. Sign in at [play.qobuz.com](https://play.qobuz.com), open your browser's developer tools, and reload with the **Network** tab open. Open a Qobuz API request and copy the value of **X-User-Auth-Token** from **Request Headers** into the integration. Keep the token private. If Ether shows **Needs attention** and the connection test fails, sign in again and paste a fresh token.
 
 If you have a Qobuz password, you can enter your email and password in the same settings. Music uses the sign-in token when you enter one. Choose **Best available**, **CD quality**, or **MP3** in the Qobuz integration settings.
 
