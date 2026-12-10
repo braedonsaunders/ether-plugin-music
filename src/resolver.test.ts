@@ -2224,10 +2224,12 @@ test("0.2.6: never repeats the same (album, query) within the short dedup window
 const SHORT_CALL_MS = 3000;
 
 /** An album resolved from `copies` NZB candidates, ready for host_refused requests. */
-function hostRefusedRig(copies: number) {
+function hostRefusedRig(copies: number, unrelatedAlternative = false) {
   const album = sampleDiscoveryAlbum();
   const candidates: SourceCandidate[] = Array.from({ length: copies }, (_, i) => ({
-    title: `Daft Punk - Discovery (2001) [FLAC] Release${i}`,
+    title: unrelatedAlternative && i > 0
+      ? "Unrelated Artist - Unrelated Album FLAC"
+      : `Daft Punk - Discovery (2001) [FLAC] Release${i}`,
     nzbUrl: `https://althub.test/${i}.nzb`,
     indexer: "altHUB",
     size: 130_000_000 + i,
@@ -2295,6 +2297,16 @@ test("host_refused: an unprobed candidate of the remembered search is still offe
   assert.equal(res.sources.length, 1);
   assert.notEqual(res.sources[0].id, refused);
   assert.ok(!calls.some((c) => c.kind === "indexer_search"), "the search memo is reused");
+});
+
+test("host_refused: an unrelated search hit does not invalidate the album on retry", () => {
+  const { album, item, resolver, cache, calls, first } = hostRefusedRig(2, true);
+  const refused = first.sources[0].id;
+  const record = cache.get(albumCacheKey(album.id));
+  const response = resolver.resolve({ item, client: { exclude: [refused], host_refused: [refused] } }, SHORT_CALL_MS);
+  assert.deepEqual(response, { sources: [], ttlSec: 30 });
+  assert.deepEqual(cache.get(albumCacheKey(album.id)), record);
+  assert.deepEqual(calls, []);
 });
 
 test("host_refused: with no other candidate remembered the answer is empty and nothing is searched", () => {

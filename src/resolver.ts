@@ -1498,10 +1498,10 @@ export class AlbumResolver {
       this.env.log("debug", `host-refused ${item.id}: answering ${sources.length} other known copies`);
       return { sources, ttlSec: 3600 };
     }
-    if (this.hasRememberedCandidate(searchMemoPrefix, excluded)) return null;
     // A press with time to spare (or a host that does not say) searches as before: it may find
     // another copy. Only the host's short same-press re-ask cannot wait for that.
     if (this.callBudgetMs === undefined || this.callBudgetMs > HOST_REFUSED_SHORT_BUDGET_MS) return null;
+    if (this.hasRememberedCandidate(searchMemoPrefix, excluded)) return null;
     this.env.log("debug", `host-refused ${item.id}: no other known copy, answering empty (short call, no new search)`);
     return { sources: [], ttlSec: HOST_REFUSED_EMPTY_TTL_SEC };
   }
@@ -1517,7 +1517,19 @@ export class AlbumResolver {
     for (const key of keys) {
       if (key.endsWith(":job")) continue;
       const memo = this.cache.get<SearchQueryMemo>(key, { fresh: true });
-      if (memo?.status === "done" && (memo.candidates || []).some((c) => !excluded.has(candidateRefOf(c)))) return true;
+      if (memo?.status !== "done" || !memo.candidates?.length) continue;
+      const [, albumId] = key.split(":", 2);
+      const album = this.cache.get<CanonicalAlbum>(`album_v2:${albumId}`);
+      if (!album) continue;
+      if (memo.candidates.some((cand) => {
+        if (excluded.has(candidateRefOf(cand))) return false;
+        const unconfirmedTorrent = !cand.cached && !isUsenetCandidate(cand);
+        if (unconfirmedTorrent && !cand.infoHash && !cand.magnet) return false;
+        const pre = preScoreAlbumCandidate(cand, album, this.settings.qualityPreference, {
+          allowUnconfirmedTorrent: unconfirmedTorrent,
+        });
+        return pre.accepted && (!unconfirmedTorrent || pre.score >= 45);
+      })) return true;
     }
     return false;
   }
