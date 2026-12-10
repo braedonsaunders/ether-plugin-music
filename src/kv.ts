@@ -43,12 +43,28 @@ export function isHostFaultOrAbort(err: unknown): boolean {
   if (!err) return false;
   const msg = typeof err === "string" ? err : String((err as { message?: unknown }).message || err);
   const code = extractFaultCode(err, msg);
+  if (code === "timeout" && isRequestTimeout(msg)) {
+    // One host request ran past its own time limit (a slow upstream, or a wait for one of the
+    // host's connections). That request failed, but the plugin call is still running and can
+    // carry on, as it does after any other failed request.
+    return false;
+  }
   if (code) {
     return FATAL_FAULT_CODES.has(code);
   }
   if (msg.includes("__ETHER_FAULT__")) return true;
   const rec = err as { name?: unknown };
   return String(rec?.name || "") === "AbortError";
+}
+
+/**
+ * A timeout of one host request, as Ether words it: "host call timed out" (the request's
+ * timeoutMs) or "host call http.fetch exceeded its 1m0s deadline" (the host call's own limit).
+ * The plugin call's deadline ("call exceeded its 30s deadline for /ether/...") is not one of
+ * these: it ends the call, so it stays fatal.
+ */
+export function isRequestTimeout(msg: string): boolean {
+  return /host call timed out|host call [\w.]+ exceeded its (?:[^"]* )?deadline/.test(msg);
 }
 
 export function rethrowHostFault(err: unknown): void {
