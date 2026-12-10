@@ -1,7 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import type { CanonicalAlbum, HostEnv, KindItem } from "./types.ts";
-import { KVCache } from "./kv.ts";
+import type { CanonicalAlbum, HostEnv, KindItem, SourceQuery } from "./types.ts";
+import { DEFAULT_CATEGORIES, KVCache } from "./kv.ts";
 import { DeezerClient } from "./deezer.ts";
 import { MusicBrainzClient } from "./musicbrainz.ts";
 import { MusicCatalog } from "./catalog.ts";
@@ -56,8 +56,13 @@ function trackOf(album: CanonicalAlbum): KindItem {
 
 /** The indexer queries a resolve of the album's first track sends, when every indexer finds nothing. */
 function queriesFor(album: CanonicalAlbum): string[] {
+  return indexerRequestsFor(album).map((q) => q.query || "");
+}
+
+function indexerRequestsFor(album: CanonicalAlbum, newznabCategories = settings.newznabCategories): SourceQuery[] {
+  const configured = { ...settings, newznabCategories };
   const kv = new Map<string, string>();
-  const queries: string[] = [];
+  const queries: SourceQuery[] = [];
   const env: HostEnv = {
     now: () => 1_760_000_000_000,
     log: () => {},
@@ -71,15 +76,15 @@ function queriesFor(album: CanonicalAlbum): string[] {
     settings: { get: () => ({}) },
     sources: {
       resolve: (q) => {
-        if (q.kind === "indexer_search") queries.push(q.query || "");
+        if (q.kind === "indexer_search") queries.push(q);
         return { candidates: [] };
       },
     },
   };
   const cache = new KVCache(env);
   cache.set(`album_v2:${album.id}`, album, 60_000);
-  const catalog = new MusicCatalog(env, cache, new DeezerClient(env, cache), new MusicBrainzClient(env, cache), settings);
-  new AlbumResolver(env, cache, catalog, settings).resolve({ item: trackOf(album) });
+  const catalog = new MusicCatalog(env, cache, new DeezerClient(env, cache), new MusicBrainzClient(env, cache), configured);
+  new AlbumResolver(env, cache, catalog, configured).resolve({ item: trackOf(album) });
   return queries;
 }
 
@@ -120,4 +125,15 @@ test("a release omitting a long subtitle reaches file verification", () => {
 test("Various Artists title checks distinguish non-Latin albums", () => {
   const album = albumOf("Various Artists", "交響曲", 2010);
   assert.equal(preScoreAlbumCandidate({ title: "VA - 別世界 [FLAC]", cached: true }, album, "flac_preferred").accepted, false);
+});
+
+test("the wider category list uses the same search calls and request limits", () => {
+  const album = albumOf("TWICE", "Formula of Love: O+T=<3", 2021);
+  const old = indexerRequestsFor(album);
+  const expanded = indexerRequestsFor(album, DEFAULT_CATEGORIES);
+  assert.ok(old.length > 0);
+  assert.deepEqual(expanded, old.map((request) => ({
+    ...request,
+    category: "3000,3010,3040,3050,3060",
+  })));
 });
