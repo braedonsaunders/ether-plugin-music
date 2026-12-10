@@ -22,7 +22,6 @@ import {
 import {
   AlbumResolver,
   albumCacheKey,
-  archiveCannotHoldAlbum,
   archiveSingleTrackOf,
   buildArchiveTrackHint,
   classifyReleaseQuality,
@@ -2645,6 +2644,7 @@ function archiveAlbum(id: string, artist: string, title: string, trackTitles: st
     artistName: artist,
     title,
     trackCount: trackTitles.length,
+    durationSec: trackTitles.length * dur,
     tracks: trackTitles.map((tt, i) => ({
       id: `${id}-t${i}`,
       deezerTrackId: 5000 + i,
@@ -2686,9 +2686,9 @@ function archiveFallbackSources(album: CanonicalAlbum, title: string, totalBytes
   return res.sources.length;
 }
 
-test("archive fallback: refuses a release below the size floor, never a real album", () => {
+test("archive fallback: scopes a named single and preserves low-bitrate albums", () => {
   const names = (n: number, f: (i: number) => string) => Array.from({ length: n }, (_, i) => f(i));
-  // DJ Kimo shape: 9 tracks of 350 s, FLAC, ~50 MB (floor 63 MB). The single's track gets it, others do not.
+  // The release names one distinct track that accounts for a small part of the album.
   const kimo = archiveAlbum("al-kimo", "DJ Kimo", "Dreams", ["Theater Of Dreams", ...names(8, (i) => `Kimo Song Number ${i + 1}`)], 350);
   const kimoTitle = "DJ Kimo EGY-Theater of Dreams-SFR519-16BIT-WEB-FLAC-2024-AFO";
   assert.equal(archiveSingleTrackOf(kimo, kimoTitle), kimo.tracks[0].id);
@@ -2712,13 +2712,9 @@ test("archive fallback: refuses a release below the size floor, never a real alb
   const mp3 = archiveAlbum("al-128", "Band", "Album", names(12, (i) => `Low Song ${i + 1}`), 210);
   assert.equal(archiveFallbackSources(mp3, "Band-Album-WEB-128-MP3-2024", 40_000_000, 2), 1);
 
-  // Format tokens only: Wave, Palace, Malachi are not WAV or ALAC.
-  const probe = archiveAlbum("al-probe", "Band", "Album", names(10, (i) => `P ${i}`), 300);
-  assert.equal(archiveCannotHoldAlbum(probe, "Palace-Malachi-Wave-Album-MP3", [{ size: 20_000_000 }]), false);
-  assert.equal(archiveCannotHoldAlbum(probe, "Band-Album-WAV", [{ size: 20_000_000 }]), true);
-  assert.equal(archiveCannotHoldAlbum(probe, "Band-Album-FLAC", [{ size: 0 }]), false, "unknown size never refuses");
-  const noDur = archiveAlbum("al-nodur", "Band", "Album", names(10, (i) => `N ${i}`), 0);
-  assert.equal(archiveCannotHoldAlbum(noDur, "Band-Album-FLAC", [{ size: 1_000_000 }]), false, "unknown durations never refuse");
+  const quiet = archiveAlbum("al-quiet", "Band", "Quiet", names(5, (i) => `Quiet Song ${i}`), 60);
+  assert.equal(archiveFallbackSources(quiet, "Band - Quiet FLAC", 5 * 931_136, 4), 1, "low-bitrate mono FLAC");
+  assert.equal(archiveFallbackSources(quiet, "Band - Quiet OPUS", 5 * 60 * 2_000, 4), 1, "16 kbps Opus");
   // Track titles that are generic or short never mark a single.
   const generic = archiveAlbum("al-gen", "Band", "Album", ["Intro", "Home", "Aaa", ...names(6, (i) => `Gen Song ${i + 1}`)], 200);
   assert.equal(archiveSingleTrackOf(generic, "Band-Intro-Home-Aaa-FLAC"), null);
@@ -2781,4 +2777,3 @@ test("archive fallback: a peek of volume 1 with 2 audio members does not refuse 
   for (let i = 0; i < 6 && res.pending; i++) res = resolver.resolve({ item: trackItemFor(album, 8) });
   assert.equal(res.sources.length, 1, "the fallback still offers the album");
 });
-

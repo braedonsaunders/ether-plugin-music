@@ -557,8 +557,9 @@ export function preScoreAlbumCandidate(
   if (candidate.size && candidate.size > 0 && album.durationSec > 60) {
     const expectedBytes = (album.durationSec * (qual.lossless ? 950 : 280) * 1000) / 8;
     const ratio = candidate.size / expectedBytes;
-    // Reject absurdly tiny (<15% of expected) or gigantic (>8x expected, likely discography/video)
-    if (ratio < 0.12 || ratio > 9.0) {
+    // A large release can be a box set or video. Low bitrates alone say nothing
+    // about how many tracks an audio release carries.
+    if (ratio > 9.0) {
       return { accepted: false, score: 0.1, reasons: ["size outside plausible album range"] };
     }
   }
@@ -867,45 +868,48 @@ export function archiveSingleTrackOf(
   const artist = normalizeText(album.artistName || "");
   if (artist) name = name.split(` ${artist} `).join(" ");
   const albumKey = normalizeText(stripEditionSuffix(album.title));
-  let best: { id: string; len: number } | null = null;
+  let match: string | null = null;
   for (const tr of album.tracks) {
     const k = normalizeText(stripEditionSuffix(tr.title));
     if (k.length < 4 || GENERIC_TRACK_TITLES.has(k)) continue;
     if (albumKey && (k === albumKey || ` ${albumKey} `.includes(` ${k} `))) continue;
-    if (name.includes(` ${k} `) && (!best || k.length > best.len)) best = { id: tr.id, len: k.length };
+    const trackPhrase = ` ${k} `;
+    if (!name.includes(trackPhrase)) continue;
+    if (match || (albumKey && name.replace(trackPhrase, " ").includes(` ${albumKey} `))) return null;
+    match = tr.id;
   }
-  return best ? best.id : null;
+  return match;
 }
 
-/**
- * True when an archive-packed release holds less data than the album can possibly need, or (for
- * a complete listing) fewer audio members than half its tracks. Floors are deliberately low
- * (lossless 160 kbps, lossy 32 kbps over the known duration) so a real album is never refused. Unknown sizes and members say nothing.
- */
-export function archiveCannotHoldAlbum(
-  album: { tracks: Array<{ durationSec?: number }> },
+/** Scope a positively identified single without assuming any minimum audio bitrate. */
+function archiveSingleTrackFallback(
+  album: CanonicalAlbum,
   releaseTitle: string,
-  archiveFiles: Array<{ size?: number }>,
-  audioMembers: number = 0
-): boolean {
-  const n = album.tracks.length;
-  if (n < 4) return false;
-  // Some audio members are listed, but fewer than half the album's tracks (callers pass the
-  // count only for a complete listing; a first-volume peek says nothing about the rest).
-  if (audioMembers > 0 && audioMembers * 2 < n) return true;
-  let total = 0;
-  for (const f of archiveFiles) {
-    if (!(typeof f.size === "number" && f.size > 0)) return false;
-    total += f.size;
+  archiveFiles: ReleaseFile[],
+  audioMembers: Array<{ path: string; size: number; stored?: boolean }>
+): string | null {
+  if (album.tracks.length < 4 || archiveFiles.length === 0 || audioMembers.length > 1) return null;
+  if (archiveFiles.some((file) => !Number.isFinite(file.size) || file.size <= 0 || file.sizeApproximate)) return null;
+  const trackId = archiveSingleTrackOf(album, releaseTitle);
+  const track = album.tracks.find((entry) => entry.id === trackId);
+  if (!track || track.durationSec <= 0 || album.tracks.some((entry) => entry.durationSec <= 0)) return null;
+  const albumSeconds = album.tracks.reduce((sum, entry) => sum + entry.durationSec, 0);
+  if (track.durationSec * 3 > albumSeconds) return null;
+
+  const member = audioMembers[0];
+  if (member) {
+    const memberTitle = parseTrackFilename(member.path, album.discCount).titleGuess;
+    if (!member.stored || member.size <= 0 || normalizeText(memberTitle) !== normalizeText(track.title)) return null;
+    // Compare with a track from this very archive, allowing the rest of the album to
+    // compress to a quarter of its bytes per second before considering it too small.
+    const archiveBytes = archiveFiles.reduce((sum, file) => sum + file.size, 0);
+    const remainingBytes = archiveBytes - member.size;
+    const estimatedRest = member.size * (albumSeconds - track.durationSec) / track.durationSec;
+    if (remainingBytes < 0 || remainingBytes * 4 >= estimatedRest) return null;
   }
-  if (total <= 0) return false;
-  const lossless = releaseTitle
-    .split(/[-_. ()[\]]+/)
-    .some((tok) => ["FLAC", "LOSSLESS", "16BIT", "24BIT", "ALAC", "WAV"].includes(tok.toUpperCase()));
-  const seconds = album.tracks.reduce((a, t) => a + (t.durationSec && t.durationSec > 0 ? t.durationSec : 0), 0);
-  // No known duration: nothing to compare the size with, so never refuse on size.
-  if (seconds <= 0) return false;
-  return total < seconds * (lossless ? 20_000 : 4_000);
+  // With no expanded member, the release name identifies the single. Its byte size
+  // alone cannot distinguish a single from a quiet, mono, or low-bitrate album.
+  return track.id;
 }
 
 /**
@@ -2263,27 +2267,12 @@ export class AlbumResolver {
 
     // Archive-packed Usenet fallback when NZB lists .rar/.zip/.7z volumes without a complete
     // expanded audio listing (e.g. uninspected archive or partial multi-volume RAR peek).
-    const singleOf = archiveSingleTrackOf(album, cand.title || "");
-    const cannotHold = archiveCannotHoldAlbum(
-      album,
-      cand.title || "",
-      archiveFiles,
-      expandedCompleteListing ? expandedAudioFiles.length : 0
-    );
-    // Too small for the album: refuse, unless the name says it is one track's single.
-    const tooSmall = cannotHold && !singleOf;
-    if (tooSmall && isUsenet && archiveFiles.length > 0 && !expandedCompleteListing) {
-      this.env.log(
-        "debug",
-        `resolve-album: reject ${album.id} [usenet] "${(cand.title || "").slice(0, 60)}" files=${files.length} reason=archive too small for this album`
-      );
-    }
+    const singleOf = archiveSingleTrackFallback(album, cand.title || "", archiveFiles, expandedAudioFiles);
     if (
       verified.length === 0 &&
       !needsAlbumFiles &&
       !expandedCompleteListing &&
       !expandedQualityRejected &&
-      !tooSmall &&
       isUsenet &&
       archiveFiles.length > 0 &&
       preScore >= 60
@@ -2298,7 +2287,7 @@ export class AlbumResolver {
         const healthBonus = health === "available" ? 8 : 0;
         const trackMap: Record<string, TrackFileMapping> = {};
         for (const tr of album.tracks) {
-          if (cannotHold && singleOf && tr.id !== singleOf) continue;
+          if (singleOf && tr.id !== singleOf) continue;
           trackMap[tr.id] = {
             track: buildArchiveTrackHint(tr),
             size: 0,
