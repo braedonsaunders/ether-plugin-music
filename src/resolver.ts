@@ -1510,7 +1510,7 @@ export class AlbumResolver {
       }
       const sources = this.buildTrackSources(item, cached.releases, excluded);
       if (sources.length > 0) {
-        return { sources, ttlSec: 3600 };
+        return { sources: this.withSecondSource(sources, cached.releases), ttlSec: 3600 };
       }
       // If every cached release was excluded on failover, invalidate & re-resolve.
       if (excluded.size > 0) {
@@ -1543,7 +1543,7 @@ export class AlbumResolver {
     }
     const sources = this.buildTrackSources(item, fresh.releases, excluded);
     if (sources.length === 0) return this.resolveRecording(item, excluded, NEGATIVE_RESPONSE_EMPTY_TTL_SEC);
-    return { sources, ttlSec: 3600 };
+    return { sources: this.withSecondSource(sources, fresh.releases), ttlSec: 3600 };
   }
 
   /**
@@ -1656,6 +1656,32 @@ export class AlbumResolver {
     if (this.hasRememberedCandidate(searchMemoPrefix, excluded)) return null;
     this.env.log("debug", `host-refused ${item.id}: no other known copy, answering empty (short call, no new search)`);
     return { sources: [], ttlSec: HOST_REFUSED_EMPTY_TTL_SEC };
+  }
+
+  /** The source a record copy comes from: the plugin that answered it, "usenet" or "debrid". Two copies of one source tend to fail the same way. */
+  private sourceKeyOf(rel: VerifiedAlbumRelease): string {
+    if (rel.sourceKind === "plugin") return `plg:${rel.candidate?.pluginRelease?.plugin || rel.candidate?.indexer || "?"}`;
+    return rel.sourceKind;
+  }
+
+  /**
+   * An answer from the album's record leads with its best copy and moves the best verified copy of a different source
+   * (Usenet beside a source plugin, or another plugin) up to second place, so Ether can fail over to it without asking
+   * again. Every other copy keeps its order after that. Archive and unconfirmed Debrid guesses never take the second place.
+   */
+  private withSecondSource(sources: PlayableSource[], releases: VerifiedAlbumRelease[]): PlayableSource[] {
+    if (sources.length < 2) return sources;
+    const relOf = (s: PlayableSource) => releases.find((r) => r.releaseId === s.id);
+    const first = relOf(sources[0]);
+    if (!first) return sources;
+    const firstKey = this.sourceKeyOf(first);
+    const idx = sources.findIndex((s, i) => {
+      const r = i > 0 ? relOf(s) : undefined;
+      return !!r && !r.isArchiveFallback && !r.isUnconfirmedDebridFallback && this.sourceKeyOf(r) !== firstKey;
+    });
+    if (idx < 0) return sources;
+    this.env.log("debug", `resolve: second copy from another source: ${sources[0].id} then ${sources[idx].id}`);
+    return [sources[0], sources[idx], ...sources.slice(1).filter((_, i) => i + 1 !== idx)];
   }
 
   /** True when a finished search of this entity still remembers a candidate that is not excluded. */

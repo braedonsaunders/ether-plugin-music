@@ -3463,3 +3463,39 @@ test("an aborted optional plugin listing cannot discard the verified album", () 
   assert.deepEqual(sources.map((s) => s.release?.candidate?.infoHash), [ordinary.infoHash]);
   assert.equal(pluginListings, 1);
 });
+
+/** The rig's record with its one copy plus extra copies cloned from it: [kind, id, flags]. */
+function secondCopyRig(extra: Array<[string, string, Record<string, unknown>?]>) {
+  const rig = hostRefusedRig(1);
+  const record = rig.cache.get<any>(albumCacheKey(rig.album.id));
+  const base = record.releases[0];
+  const clones = extra.map(([kind, id, flags]) => ({
+    ...base,
+    releaseId: id,
+    sourceKind: kind,
+    candidate: kind === "plugin" ? { ...base.candidate, indexer: "slsksource", pluginRelease: { plugin: "community.slsksource", id } } : base.candidate,
+    ...flags,
+  }));
+  rig.cache.set(albumCacheKey(rig.album.id), { ...record, releases: [base, ...clones] }, 60_000);
+  return { ...rig, base, ids: [base.releaseId, ...clones.map((c) => c.releaseId)] };
+}
+
+test("second copy: a usenet copy followed by usenet copies leads with a source plugin copy second", () => {
+  const { item, resolver, ids } = secondCopyRig([["usenet", "nzb:two"], ["plugin", "plg:community.slsksource:a"]]);
+  const res = resolver.resolve({ item });
+  assert.deepEqual(res.sources.map((s) => s.id), [ids[0], "plg:community.slsksource:a", "nzb:two"]);
+});
+
+test("second copy: two copies of one source keep their order", () => {
+  const { item, resolver, ids } = secondCopyRig([["usenet", "nzb:two"]]);
+  assert.deepEqual(resolver.resolve({ item }).sources.map((s) => s.id), [ids[0], "nzb:two"]);
+});
+
+test("second copy: an archive or unconfirmed debrid guess never takes the second place", () => {
+  const { item, resolver, ids } = secondCopyRig([
+    ["usenet", "nzb:two"],
+    ["debrid", "deb:guess", { isUnconfirmedDebridFallback: true }],
+    ["usenet", "nzb:arch", { isArchiveFallback: true }],
+  ]);
+  assert.deepEqual(resolver.resolve({ item }).sources.map((s) => s.id), [ids[0], "nzb:two", "deb:guess", "nzb:arch"]);
+});
