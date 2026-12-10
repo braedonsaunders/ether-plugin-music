@@ -64,8 +64,8 @@
         "newznabCategories": {
           "type": "string",
           "title": "Audio indexer categories",
-          "description": "Comma-separated Newznab audio categories searched for albums (3000 Audio, 3010 MP3, 3040 Lossless).",
-          "default": "3000,3010,3040"
+          "description": "Comma-separated Newznab audio categories searched for albums (3000 Audio, 3010 MP3, 3040 Lossless, 3050 Other, 3060 Foreign).",
+          "default": "3000,3010,3040,3050,3060"
         },
         "videoQualityPreference": {
           "type": "string",
