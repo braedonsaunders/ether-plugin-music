@@ -387,7 +387,7 @@ export function classifyReleaseQuality(
   }
 
   const is320OrHigh =
-    /\b(?:320|cbr\s*320|v0|aac\s*256|m4a\s*256|itunes\s*plus|opus)\b/i.test(t) ||
+    /\b(?:320(?:k|kbps)?|cbr\s*320|v0|aac\s*256|m4a\s*256|itunes\s*plus|opus)\b/i.test(t) ||
     firstFile?.ext === "opus" ||
     firstFile?.ext === "m4a" ||
     firstFile?.ext === "aac";
@@ -612,7 +612,10 @@ export function preScoreAlbumCandidate(
 
   // Size sanity check against album duration
   if (candidate.size && candidate.size > 0 && album.durationSec > 60) {
-    const expectedBytes = (album.durationSec * (qual.lossless ? 950 : 280) * 1000) / 8;
+    // A name that states no format ("Artist - Album (1973) [24B-192kHz]", "Artist-Album-WEB-2021-GRP")
+    // is classed lossy, but may well be FLAC, even hi-res: bound it by the lossless rate, not MP3's.
+    const formatNamed = /\b(?:flac|alac|wav|aiff|wavpack|lossless|mp3|aac|m4a|opus|ogg|320(?:k|kbps)?|v0|v2|256(?:k|kbps)?)\b/i.test(relTitle);
+    const expectedBytes = (album.durationSec * (qual.lossless || !formatNamed ? 950 : 280) * 1000) / 8;
     const ratio = candidate.size / expectedBytes;
     // A large release can be a box set or video. Low bitrates alone say nothing
     // about how many tracks an audio release carries.
