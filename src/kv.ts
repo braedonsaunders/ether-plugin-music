@@ -120,6 +120,9 @@ export function defaultHostEnv(): HostEnv {
   };
 }
 
+export const DEFAULT_CATEGORIES = "3000,3010,3040,3050,3060";
+const LEGACY_DEFAULT_CATEGORIES = "3000,3010,3040";
+
 export function readSettings(env: HostEnv, reqSettings?: Record<string, unknown>): PluginSettings {
   const base = reqSettings && Object.keys(reqSettings).length > 0
     ? reqSettings
@@ -133,7 +136,11 @@ export function readSettings(env: HostEnv, reqSettings?: Record<string, unknown>
   const cs = String(base?.curatedSize || "standard");
   const curatedSize: CuratedSize =
     cs === "compact" || cs === "large" ? cs : "standard";
-  const cats = String(base?.newznabCategories || "3000,3010,3040").trim() || "3000,3010,3040";
+  // Audio/Other (3050) and Audio/Foreign (3060) too: some indexers file K-pop, J-pop and other
+  // non-English music under Foreign, and not every indexer includes sub-categories when 3000 is
+  // searched. The old default, which settings may hold unchanged, means "the default" and moves with it.
+  const savedCats = String(base?.newznabCategories || "").replace(/\s+/g, "");
+  const cats = !savedCats || savedCats === LEGACY_DEFAULT_CATEGORIES ? DEFAULT_CATEGORIES : savedCats;
   const concertCats =
     String(base?.concertNewznabCategories || "2000,2040,2045,3020,5000").trim() ||
     "2000,2040,2045,3020,5000";
