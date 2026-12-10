@@ -38,6 +38,7 @@ import {
   isVariousArtists,
   joinedArtistSpelling,
   normalizeText,
+  normalizeSeriesNumbers,
   seriesNumbers,
   parseTrackFilename,
   sharedNamePrefix,
@@ -481,8 +482,8 @@ function albumTitleWithoutSubtitle(title: string): string {
 
 /** Compare full words, including letters and marks not covered by the legacy title scorer. */
 function containsTitlePhrase(release: string, title: string): boolean {
-  const phrase = indexerQueryText(title).toLowerCase();
-  return Boolean(phrase) && ` ${indexerQueryText(release).toLowerCase()} `.includes(` ${phrase} `);
+  const phrase = normalizeSeriesNumbers(indexerQueryText(title).toLowerCase());
+  return Boolean(phrase) && ` ${normalizeSeriesNumbers(indexerQueryText(release).toLowerCase())} `.includes(` ${phrase} `);
 }
 
 /**
@@ -533,10 +534,11 @@ export function preScoreAlbumCandidate(
   const artistRatio = variousArtists ? 1 : artistTokens.length > 0 ? artistHits / artistTokens.length : 1;
 
   // Album title match check
-  const albumTokens = normAlbum.split(/\s+/).filter((t) => t.length >= 2 && t !== "the" && t !== "and");
+  const seriesRelease = normalizeSeriesNumbers(normRel);
+  const albumTokens = normalizeSeriesNumbers(normAlbum).split(/\s+/).filter((t) => t.length >= 2 && t !== "the" && t !== "and");
   let albumHits = 0;
   for (const tok of albumTokens) {
-    if (relWords.has(tok) || normRel.includes(tok)) albumHits++;
+    if (seriesRelease.includes(tok)) albumHits++;
   }
   const useUnicodeTitle = !normAlbum || /[^\x00-\x7f]/.test(indexerQueryText(cleanAlbum));
   const albumRatio = useUnicodeTitle
@@ -564,10 +566,13 @@ export function preScoreAlbumCandidate(
 
   // "Vol. 2" or "Part II" is a different album from "Vol. 1" or "Part I".
   const wantVolumes = seriesNumbers(cleanAlbum);
-  if (wantVolumes.length > 0) {
+  if (wantVolumes.size > 0) {
     const gotVolumes = seriesNumbers(relTitle);
-    if (gotVolumes.length > 0 && !gotVolumes.some((n) => wantVolumes.includes(n))) {
-      return { accepted: false, score: 0.2, reasons: ["different volume or part"] };
+    for (const [marker, wanted] of wantVolumes) {
+      const found = gotVolumes.get(marker);
+      if (found && [...found].some((number) => !wanted.has(number))) {
+        return { accepted: false, score: 0.2, reasons: ["different volume or part"] };
+      }
     }
   }
 

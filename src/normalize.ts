@@ -42,21 +42,44 @@ export function stripEditionSuffix(title: string): string {
   return out || String(title || "").trim();
 }
 
-const ROMAN: Record<string, number> = { i: 1, ii: 2, iii: 3, iv: 4, v: 5, vi: 6, vii: 7, viii: 8, ix: 9, x: 10 };
+const SERIES_MARKERS: Record<string, string> = {
+  vol: "volume", volume: "volume", part: "part", pt: "part",
+  chapter: "chapter", chap: "chapter", ch: "chapter", episode: "episode", ep: "episode",
+  act: "act", book: "book", no: "number",
+};
+const ROMAN_DIGIT: Record<string, number> = { i: 1, v: 5, x: 10, l: 50, c: 100 };
 
-/**
- * Volume and part numbers in a title ("Awesome Mix Vol. 1", "Part II", "Chapter 3"), as numbers.
- * Title-word matching ignores one-character words, so "Vol 1" and "Vol 2" otherwise look the same.
- */
-export function seriesNumbers(title: string): number[] {
-  const norm = normalizeText(title);
-  const out = new Set<number>();
-  for (const m of norm.matchAll(/\b(?:vol|volume|part|pt|chapter|chap|ch|episode|ep|act|book|no)\s+(\d{1,3}|[ivx]{1,4})\b/g)) {
-    const raw = m[1];
-    const n = /^\d+$/.test(raw) ? Number(raw) : ROMAN[raw];
-    if (n) out.add(n);
+const SERIES_NUMBER_PATTERN = /\b(vol|volume|part|pt|chapter|chap|ch|episode|ep|act|book|no)\s+(\d{1,3}|[ivxlc]+)\b/g;
+
+function seriesNumber(raw: string): number | undefined {
+  if (/^\d+$/.test(raw)) return Number(raw);
+  if (!/^(?=[ivxlc])c{0,3}(?:xc|xl|l?x{0,3})(?:ix|iv|v?i{0,3})$/.test(raw)) return undefined;
+  return [...raw].reduce((sum, digit, i) => {
+    const value = ROMAN_DIGIT[digit];
+    return sum + (value < (ROMAN_DIGIT[raw[i + 1]] || 0) ? -value : value);
+  }, 0);
+}
+
+export function normalizeSeriesNumbers(words: string): string {
+  return words.replace(SERIES_NUMBER_PATTERN, (full, marker, raw) => {
+    const number = seriesNumber(raw);
+    return number === undefined ? full : `${SERIES_MARKERS[marker]} ${number}`;
+  });
+}
+
+/** Compare each numbered part of a title independently, including compound series titles. */
+export function seriesNumbers(title: string): Map<string, Set<number>> {
+  const out = new Map<string, Set<number>>();
+  const words = indexerQueryText(title).toLowerCase();
+  for (const m of words.matchAll(SERIES_NUMBER_PATTERN)) {
+    const number = seriesNumber(m[2]);
+    if (number === undefined) continue;
+    const marker = SERIES_MARKERS[m[1]];
+    const numbers = out.get(marker) ?? new Set<number>();
+    numbers.add(number);
+    out.set(marker, numbers);
   }
-  return Array.from(out);
+  return out;
 }
 
 /**
