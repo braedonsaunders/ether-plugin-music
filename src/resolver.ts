@@ -38,6 +38,7 @@ import {
   isVariousArtists,
   joinedArtistSpelling,
   normalizeText,
+  seriesNumbers,
   parseTrackFilename,
   stripEditionSuffix,
   stripFeaturing,
@@ -540,6 +541,15 @@ export function preScoreAlbumCandidate(
     reasons.push("self-titled album: check track files");
   }
 
+
+  // "Vol. 2" or "Part II" is a different album from "Vol. 1" or "Part I".
+  const wantVolumes = seriesNumbers(cleanAlbum);
+  if (wantVolumes.length > 0) {
+    const gotVolumes = seriesNumbers(relTitle);
+    if (gotVolumes.length > 0 && !gotVolumes.some((n) => wantVolumes.includes(n))) {
+      return { accepted: false, score: 0.2, reasons: ["different volume or part"] };
+    }
+  }
 
   // Exact contiguous album phrase boost
   if (normAlbum.length >= 3 && normRel.includes(normAlbum)) {
