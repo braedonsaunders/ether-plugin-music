@@ -182,6 +182,19 @@ function importTrackOf(t: DeezerTrack): ImportTrack {
 export const PLAYLIST_MEMBERS = 50;
 const PLAYLISTS_BUCKET_KEY = "playlists_bucket";
 export const MAX_BACKFILL_TRIED = 400;
+/**
+ * Live search. Ether waits about 2 s for an answer, keeps the search running in the background
+ * and answers the same query from it for 10 minutes, so time spent past 2 s is not wasted. A Deezer
+ * request cut off early returns nothing at all, though, so each request gets time to answer
+ * (Deezer is often 0.5-1 s away from servers outside Europe) before the later steps start.
+ */
+const SEARCH_REQUEST_TIMEOUT_MS = 1500;
+/** No new artist or album lookup starts after this. */
+const SEARCH_LOOKUP_UNTIL_MS = 2600;
+/** No new album or artist details start after this. */
+const SEARCH_HYDRATE_UNTIL_MS = 3000;
+/** The whole search aims to finish by this. */
+const SEARCH_TOTAL_MS = 4000;
 const BACKFILL_RETRY_MS = 3 * DAY_MS;
 const BACKFILL_QUEUE_TTL_MS = 14 * DAY_MS;
 
@@ -1450,6 +1463,9 @@ export class MusicCatalog {
     if (!q) return { items: [] };
 
     const startMs = this.env.now();
+    const elapsed = () => this.env.now() - startMs;
+    /** Time left until `until` ms into the search, kept between min and max. */
+    const remaining = (until: number, min: number, max: number) => Math.max(min, Math.min(max, until - elapsed()));
     const wantsNovelty = /\b(?:tribute|karaoke|lullab(?:y|ies)|remix(?:es)?|tabata|8-?bit|salute|cover)\b/i.test(q);
     const out: KindItem[] = [];
     const emittedIds = new Set<string>();
@@ -1470,11 +1486,12 @@ export class MusicCatalog {
       const extId = artistExternalId(ar.id);
       const existingIdx = artistIdxById.get(extId);
       let data = ar;
-      if (hydrateIfSparse && !(data.nb_fan && data.nb_fan > 0) && this.env.now() - startMs < 950) {
+      if (hydrateIfSparse && !(data.nb_fan && data.nb_fan > 0) && elapsed() < SEARCH_HYDRATE_UNTIL_MS) {
         const full = this.dz.getArtist(ar.id);
-        if (full) {
+        // Only an answer about the artist asked for may fill in its details.
+        if (full && (!full.id || full.id === ar.id)) {
           data = {
-            id: full.id || ar.id,
+            id: ar.id,
             name: full.name || ar.name,
             picture_xl: full.picture_xl || ar.picture_xl,
             picture_big: full.picture_big || ar.picture_big,
@@ -1518,8 +1535,8 @@ export class MusicCatalog {
       pushUnique(buildConcertItem(c, ci + 1));
     }
 
-    // 1. Live search artists and albums within Ether's 2.0s interactive liveSearch budget.
-    const rawArtists = this.dz.searchArtists(q, 6, 650);
+    // 1. Live search artists and albums.
+    const rawArtists = this.dz.searchArtists(q, 6, SEARCH_REQUEST_TIMEOUT_MS);
     // Skip 0-album ghost duplicates and deduplicate by normalized name (keeping highest fan count).
     const artistsByName = new Map<string, (typeof rawArtists)[number]>();
     for (const a of rawArtists) {
@@ -1536,7 +1553,10 @@ export class MusicCatalog {
       .sort((a, b) => (b.nb_fan || 0) - (a.nb_fan || 0))
       .slice(0, 4);
 
-    const rawAlbums = this.dz.searchAlbums(q, 8, 650);
+    const rawAlbums = this.dz.searchAlbums(q, 8, remaining(SEARCH_LOOKUP_UNTIL_MS, 600, SEARCH_REQUEST_TIMEOUT_MS));
+    if (rawArtists.length === 0 && rawAlbums.length === 0) {
+      this.env.log("info", `search: no Deezer answer for "${q.slice(0, 60)}" after ${elapsed()} ms (nothing found, a timeout, or the rate limit)`);
+    }
     // Prioritize canonical full albums over EPs/singles and drop derivative/tribute spam.
     const filteredAlbums = rawAlbums.filter((al) => {
       if (!al?.id || !al.artist?.id) return false;
@@ -1559,7 +1579,7 @@ export class MusicCatalog {
     }
 
     // 2. If album search had fewer than 2 hits, pull top studio albums for the #1 matched artist
-    if (artists[0] && albumsToHydrate.length < 2 && this.env.now() - startMs < 750) {
+    if (artists[0] && albumsToHydrate.length < 2 && elapsed() < SEARCH_HYDRATE_UNTIL_MS) {
       const topArtistAlbums = this.dz.getArtistAlbums(artists[0].id, 8);
       for (const al of topArtistAlbums) {
         if (
@@ -1580,8 +1600,11 @@ export class MusicCatalog {
     const artistGenresSeen = new Map<string, string[]>();
     const hydratedAlbums: CanonicalAlbum[] = [];
     for (let i = 0; i < albumsToHydrate.length; i++) {
-      if (this.env.now() - startMs > 1200) break;
-      const canonical = this.loadCanonicalAlbum(albumsToHydrate[i], { allowMusicBrainz: false });
+      if (elapsed() > SEARCH_HYDRATE_UNTIL_MS) break;
+      const canonical = this.loadCanonicalAlbum(albumsToHydrate[i], {
+        allowMusicBrainz: false,
+        timeoutMs: remaining(SEARCH_TOTAL_MS, 500, SEARCH_REQUEST_TIMEOUT_MS),
+      });
       if (!canonical) continue;
       hydratedAlbums.push(canonical);
       // Hydrate the #1 album's artist with real fan count & portrait so e.g. AC/DC ranks authentically.
@@ -1638,7 +1661,7 @@ export class MusicCatalog {
     // Dynamic zero-auth concert film discovery when the query explicitly asks for live/concert
     // footage and curated matches were sparse.
     const looksConcertQuery = /\b(?:concert|live|unplugged|tour|stadium|wembley|pompeii|festival|montreux|basement|show|film)\b/i.test(q);
-    if (looksConcertQuery && matchedCuratedConcerts.length < 2 && this.env.now() - startMs < 1300) {
+    if (looksConcertQuery && matchedCuratedConcerts.length < 2 && elapsed() < SEARCH_HYDRATE_UNTIL_MS) {
       const topArtist = matchedArtistIdsForConcerts[0];
       if (topArtist) {
         const liveHits = searchLiveConcerts(this.env, this.cache, q, topArtist, 550);
@@ -1649,8 +1672,8 @@ export class MusicCatalog {
     }
 
     // 4. Direct track search results (when searching by song title and budget remains)
-    if (this.env.now() - startMs < 1200) {
-      const tracks = this.dz.searchTracks(q, 6, 550);
+    if (elapsed() < SEARCH_LOOKUP_UNTIL_MS + 600) {
+      const tracks = this.dz.searchTracks(q, 6, remaining(SEARCH_TOTAL_MS, 500, 1200));
       for (const tr of tracks) {
         if (!tr.id || !tr.album?.id || !tr.artist?.id) continue;
         if (!wantsNovelty && isTributeOrNoveltyRelease(tr.artist.name || "", tr.album.title || tr.title)) continue;
@@ -1663,8 +1686,8 @@ export class MusicCatalog {
         // clobber an existing full album record (summary, duration, childCount, year) or
         // pollute the library with 0-track / idx=0 cover singles.
         let canonical = this.cache.get<CanonicalAlbum>(`album_v2:${extAlbId}`);
-        if (!canonical && this.env.now() - startMs < 1350) {
-          canonical = this.loadCanonicalAlbum(tr.album.id, { allowMusicBrainz: false, timeoutMs: 450 });
+        if (!canonical && elapsed() < SEARCH_TOTAL_MS - 400) {
+          canonical = this.loadCanonicalAlbum(tr.album.id, { allowMusicBrainz: false, timeoutMs: remaining(SEARCH_TOTAL_MS, 400, 900) });
         }
         if (canonical) {
           ensureArtist({ id: canonical.deezerArtistId, name: canonical.artistName });

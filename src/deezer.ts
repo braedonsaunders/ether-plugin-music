@@ -4,6 +4,13 @@ import { KVCache, HOUR_MS, DAY_MS, rethrowHostFault } from "./kv.ts";
 const DEEZER_BASE = "https://api.deezer.com";
 const USER_AGENT = "EtherMusic/0.2.6 (https://ether.media)";
 const RATE_BUCKET = "rl:deezer";
+const RATE_WINDOW_MS = 5000;
+/**
+ * Deezer allows 50 requests per 5 s, shared by everything the plugin does. The background sync
+ * stops at 40, so the requests a viewer's search or play needs are always there; those may go to 48.
+ */
+const SYNC_RATE_MAX = 40;
+const VIEWER_RATE_MAX = 48;
 
 function slimArtist(a: DeezerArtist): DeezerArtist {
   const out: DeezerArtist = { id: a.id, name: a.name };
@@ -155,8 +162,9 @@ export class DeezerClient {
     const cached = this.cache.get<T>(cacheKey, { memOnly });
     if (cached !== null) return cached;
 
-    // Respect Deezer's 50 req / 5s public rate limit (stay safely under at 38 / 5s).
-    if (!this.cache.tryAcquireRateSlot(RATE_BUCKET, 38, 5000)) {
+    // Respect Deezer's 50 req / 5s public rate limit, leaving room for viewers (see SYNC_RATE_MAX).
+    const maxInWindow = this.strictRateLimit ? SYNC_RATE_MAX : VIEWER_RATE_MAX;
+    if (!this.cache.tryAcquireRateSlot(RATE_BUCKET, maxInWindow, RATE_WINDOW_MS)) {
       const stale = this.cache.getStale<T>(cacheKey, { memOnly });
       if (stale !== null) return stale;
       if (this.strictRateLimit) {
