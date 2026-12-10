@@ -2579,7 +2579,7 @@ test("a single is searched and matched by its title alone", () => {
   assert.equal(pre.accepted, true, pre.reasons.join(", "));
 });
 
-test("a self-titled album does not match the artist's other releases", () => {
+test("a self-titled album ranks the artist's other releases lower", () => {
   const album = { artistName: "Metallica", title: "Metallica (Remastered 2021)", year: 1991, releaseType: "album" as const, durationSec: 3750 };
   const score = (title: string) =>
     preScoreAlbumCandidate({ title, nzbUrl: "https://x.test/1", indexer: "x" }, album, "flac_preferred");
@@ -2595,7 +2595,7 @@ test("a self-titled album does not match the artist's other releases", () => {
     '[2/10] "Metallica - One 1989 UK Vertigo METCD5/Metallica - One (Vertigo METCD5).flac"',
   ]) {
     const pre = score(other);
-    assert.equal(pre.accepted, false, `${other} is another title`);
+    assert.ok(pre.score < score("Metallica (1991) [FLAC]").score, other);
     assert.match(pre.reasons.join(" "), /self-titled/);
   }
   for (const same of [
@@ -2618,4 +2618,20 @@ test("a self-titled album does not match the artist's other releases", () => {
     ).accepted,
     true
   );
+});
+
+
+test("a self-titled album accepts alternate names and reissue years with matching files", () => {
+  const album: CanonicalAlbum = { ...sampleDiscoveryAlbum(), id: "al-metallica", artistName: "Metallica", title: "Metallica", year: 1991 };
+  for (const title of ["Metallica (Black Album) [FLAC]", "Metallica - 2021 FLAC"]) {
+    const candidate = { title, nzbUrl: "https://x.test/black-album" };
+    const files = album.tracks.map((track, index) => ({
+      index, path: `${index + 1} - ${track.title}.flac`, size: 30_000_000,
+    }));
+    const resolver = resolverFor(album, (q) => ({
+      candidates: q.kind === "indexer_search" ? [candidate] :
+        q.kind === "release_files" ? [{ ...candidate, files }] : [],
+    }));
+    assert.ok(resolver.resolve({ item: trackItemFor(album, 0) }).sources.length > 0, title);
+  }
 });

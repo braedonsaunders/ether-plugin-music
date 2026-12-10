@@ -380,9 +380,8 @@ const RELEASE_DESCRIPTION_WORDS = new Set(
  * alone. Tells apart the ones that name another title: the album's name appears once only, and
  * the rest of the release name carries title words (or one such word without the album's year).
  */
-export function isOtherTitleForSelfTitledAlbum(
+export function selfTitledNeedsFileMatch(
   relTitle: string,
-  _normRel: string,
   normArtist: string,
   normAlbum: string,
   albumYear: number
@@ -452,10 +451,6 @@ export function preScoreAlbumCandidate(
 
   const reasons: string[] = [];
 
-  if (isOtherTitleForSelfTitledAlbum(relTitle, normRel, normArtist, normAlbum, album.year)) {
-    return { accepted: false, score: 0.2, reasons: ["self-titled album: release names another title"] };
-  }
-
   // Artist match check (all significant artist tokens or strong similarity)
   const artistTokens = normArtist.split(/\s+/).filter((t) => t.length >= 2 && t !== "the");
   const relWords = new Set(normRel.split(/\s+/));
@@ -482,6 +477,11 @@ export function preScoreAlbumCandidate(
 
   let score = qual.points * 0.45 + artistRatio * 20 + albumRatio * 25;
   reasons.push(qual.label);
+  if (selfTitledNeedsFileMatch(relTitle, normArtist, normAlbum, album.year)) {
+    score -= 25;
+    reasons.push("self-titled album: check track files");
+  }
+
 
   // Exact contiguous album phrase boost
   if (normAlbum.length >= 3 && normRel.includes(normAlbum)) {
@@ -2100,12 +2100,15 @@ export class AlbumResolver {
     const files = listed.files;
     const isCached = listed.cached;
 
+    const needsAlbumFiles = selfTitledNeedsFileMatch(
+      cand.title || "", normalizeText(album.artistName), normalizeText(coreReleaseTitle(album.title)), album.year
+    );
     const isUsenet = isUsenetCandidate(cand);
     if (!isUsenet && !isCached) return false;
     if (files.length === 0) {
       // Cached Debrid torrent whose provider did not return a file list: keep a structured
       // release.track fallback so Ether's debrid.ChooseFile can select the track at acquire time.
-      if (!isUsenet && isCached && preScore >= 55) {
+      if (!needsAlbumFiles && !isUsenet && isCached && preScore >= 55) {
         const qual = classifyReleaseQuality(cand.title || "", undefined, this.settings.qualityPreference);
         if (qual.points >= 0) {
           const trackMap: Record<string, TrackFileMapping> = {};
@@ -2205,6 +2208,7 @@ export class AlbumResolver {
     // expanded audio listing (e.g. uninspected archive or partial multi-volume RAR peek).
     if (
       verified.length === 0 &&
+      !needsAlbumFiles &&
       !expandedCompleteListing &&
       !expandedQualityRejected &&
       isUsenet &&
