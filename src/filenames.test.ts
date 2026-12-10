@@ -1,0 +1,64 @@
+import test from "node:test";
+import assert from "node:assert/strict";
+import type { CanonicalAlbum } from "./types.ts";
+import { matchAlbumReleaseFiles } from "./resolver.ts";
+import { parseTrackFilename, sharedNamePrefix } from "./normalize.ts";
+
+function discovery(): CanonicalAlbum {
+  const tr = (n: number, title: string, durationSec: number) => ({
+    id: `tr-${n}`, deezerTrackId: n, title, disc: 1, trackNumber: n, durationSec, explicit: false, artistName: "Daft Punk",
+  });
+  return {
+    id: "al-302127", deezerAlbumId: 302127, artistId: "ar-27", deezerArtistId: 27, artistName: "Daft Punk",
+    title: "Discovery", releaseDate: "2001-03-07", year: 2001, releaseType: "album", genres: [], label: "",
+    fans: 1, durationSec: 1057, trackCount: 4, discCount: 1, coverXL: "", coverBig: "", curation: [],
+    tracks: [tr(1, "One More Time", 320), tr(2, "Aerodynamic", 212), tr(3, "Digital Love", 301), tr(4, "Harder, Better, Faster, Stronger", 224)],
+  };
+}
+
+const sizes = [36_800_000, 24_400_000, 34_600_000, 25_700_000];
+const files = (names: string[]) => names.map((path, i) => ({ index: i + 1, path, size: sizes[i] }));
+
+/** Which file each track got, in track order. */
+function matched(names: string[]): Array<string | undefined> {
+  const res = matchAlbumReleaseFiles(discovery(), "Daft Punk - Discovery (2001) [FLAC]", files(names), "flac_preferred");
+  if (!res.matched) return [];
+  return ["tr-1", "tr-2", "tr-3", "tr-4"].map((id) => res.tracks[id]?.file);
+}
+
+test("names are read as vinyl sides, untagged numbers, scene names and shared prefixes", () => {
+  assert.deepEqual(parseTrackFilename("B2. Money.flac").vinyl, { side: "B", n: 2 });
+  assert.equal(parseTrackFilename("B2. Money.flac").titleGuess, "Money");
+  const untagged = parseTrackFilename("Audio Track 03.wav");
+  assert.equal(untagged.track, 3);
+  assert.equal(untagged.untitled, true);
+  assert.equal(parseTrackFilename("05-pink_floyd-the_great_gig_in_the_sky-grp.mp3").titleGuess, "the great gig in the sky");
+  assert.equal(sharedNamePrefix(["Air - Moon Safari - 01 La femme", "Air - Moon Safari - 02 Sexy Boy"]), "Air - Moon Safari - ");
+  assert.equal(sharedNamePrefix(["01 - Air - La femme", "02 - Air - Sexy Boy"]), "");
+  assert.equal(sharedNamePrefix(["Air - Moon Safari", "Air - Moon Safari"]), "Air - ");
+});
+
+test("a Bandcamp download (Artist - Album - 01 Title) plays every track", () => {
+  const names = [
+    "Daft Punk - Discovery - 01 One More Time.flac",
+    "Daft Punk - Discovery - 02 Aerodynamic.flac",
+    "Daft Punk - Discovery - 03 Digital Love.flac",
+    "Daft Punk - Discovery - 04 Harder, Better, Faster, Stronger.flac",
+  ];
+  assert.deepEqual(matched(names), names);
+});
+
+test("an untagged rip (Track01, Track02, ...) plays when its count matches the album", () => {
+  const names = ["CD/Track01.flac", "CD/Track02.flac", "CD/Track03.flac", "CD/Track04.flac"];
+  assert.deepEqual(matched(names), names);
+});
+
+test("a vinyl rip (A1, A2, B1, B2) plays in side order", () => {
+  const names = ["Discovery/A1 Side One Opener.flac", "Discovery/A2 Aero.flac", "Discovery/B1 Love.flac", "Discovery/B2 Stronger.flac"];
+  assert.deepEqual(matched(names), names);
+});
+
+test("disc-and-track numbers (101, 102, ...) on a one-disc album play every track", () => {
+  const names = ["101 Side One Opener.flac", "102 Aero.flac", "103 Love.flac", "104 Stronger.flac"];
+  assert.deepEqual(matched(names), names);
+});
