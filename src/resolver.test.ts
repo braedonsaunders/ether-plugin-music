@@ -2754,8 +2754,11 @@ test("cache-only detail and incomplete search results never delay another track'
   }
 });
 
-function resolverFor(album: CanonicalAlbum, onResolve: (q: SourceQuery) => { candidates: SourceCandidate[] }) {
-  const { env } = makeFakeHost({ onResolve });
+function resolverFor(
+  album: CanonicalAlbum,
+  onResolve: (q: SourceQuery) => { candidates: SourceCandidate[] },
+  { env } = makeFakeHost({ onResolve })
+) {
   const cache = new KVCache(env);
   cache.set(`album_v2:${album.id}`, album, 60_000);
   const settings = {
@@ -3434,3 +3437,29 @@ for (const ordinary of [
     assert.deepEqual(indexes, [1]);
   });
 }
+
+test("an aborted optional plugin listing cannot discard the verified album", () => {
+  const album = sampleDiscoveryAlbum();
+  const ordinary: SourceCandidate = { title: "Daft Punk - Discovery [FLAC]", infoHash: "a".repeat(40), cached: true };
+  let pluginListings = 0;
+  const onResolve = (q: SourceQuery) => {
+    if (q.kind === "indexer_search") return { candidates: [pluginAlbum, ordinary] };
+    if (q.kind === "release_files") {
+      if (q.candidate?.pluginRelease) {
+        pluginListings++;
+        throw new Error('__ETHER_FAULT__{"code":"deadline_exceeded","message":"deadline"}');
+      }
+      const files = album.tracks.map((t, index) => ({ index, path: `${index + 1} - ${t.title}.flac`, size: 30_000_000 }));
+      return { candidates: [{ ...ordinary, files }] };
+    }
+    return { candidates: [] };
+  };
+  const host = makeFakeHost({ onResolve });
+  const resolver = resolverFor(album, onResolve, host);
+  const item = trackItemFor(album, 0);
+  assert.throws(() => resolveUntilAnswered(resolver, item), /deadline_exceeded/);
+  const otherWorker = resolverFor(album, onResolve, host);
+  const { sources } = resolveUntilAnswered(otherWorker, item);
+  assert.deepEqual(sources.map((s) => s.release?.candidate?.infoHash), [ordinary.infoHash]);
+  assert.equal(pluginListings, 1);
+});

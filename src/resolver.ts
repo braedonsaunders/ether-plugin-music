@@ -1872,7 +1872,16 @@ export class AlbumResolver {
         this.cache.set(albumStageKey(albumId), stage, STAGE_CACHE_TTL_MS);
         return { done: false, verifiedCount: 0 };
       }
-      if (isFallbackProbe) stage.pluginProbed = true;
+      if (isFallbackProbe) {
+        // A slow optional listing can abort the route. Persist the verified copies
+        // first so a continuation on another worker can answer without probing again.
+        if (this.env.now() - startMs >= 1500) {
+          this.cache.set(albumStageKey(albumId), stage, STAGE_CACHE_TTL_MS);
+          return { done: false, verifiedCount: stage.verified.length };
+        }
+        stage.pluginProbed = true;
+        this.cache.set(albumStageKey(albumId), stage, STAGE_CACHE_TTL_MS);
+      }
       stage.nextIdx++;
       if (this.probeSingleCandidate(stage, cand, preScore, allowUsenetCheck, startMs)) {
         // Its usenet_check did not fit this slice: it runs first in the next one.
@@ -1910,16 +1919,16 @@ export class AlbumResolver {
     return this.finalizeAlbumResolution(albumId, stage);
   }
 
-  /**
-   * Ordinary releases are verified and no source-plugin copy was probed yet: moves the stage to the first plugin
-   * candidate (skipping the remaining ordinary ones) so exactly one plugin copy is probed behind them.
-   */
   private hasFullOrdinaryRelease(stage: ResolveStage): boolean {
     return stage.verified.some((release) =>
       release.sourceKind !== "plugin" && Object.keys(release.tracks).length >= stage.album.tracks.length
     );
   }
 
+  /**
+   * Ordinary releases are verified and no source-plugin copy was probed yet: moves the stage to the first plugin
+   * candidate (skipping the remaining ordinary ones) so exactly one plugin copy is probed behind them.
+   */
   private jumpToPluginCopy(stage: ResolveStage): boolean {
     if (stage.pluginProbed || !this.hasFullOrdinaryRelease(stage)) return false;
     const idx = stage.preRanked.findIndex((x, i) => i >= stage.nextIdx && isPluginCandidate(x.cand));
