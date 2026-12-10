@@ -62,3 +62,31 @@ test("disc-and-track numbers (101, 102, ...) on a one-disc album play every trac
   const names = ["101 Side One Opener.flac", "102 Aero.flac", "103 Love.flac", "104 Stronger.flac"];
   assert.deepEqual(matched(names), names);
 });
+
+test("number-only files do not confirm a self-titled album", () => {
+  const album = { ...discovery(), title: "Daft Punk" };
+  const names = ["Track01.flac", "Track02.flac", "Track03.flac", "Track04.flac"];
+  assert.equal(matchAlbumReleaseFiles(album, "Daft Punk - Homework [FLAC]", files(names), "flac_preferred").matched, false);
+});
+
+test("a partial folder cannot discard an unknown prefix to invent exact titles", () => {
+  const names = ["Live Edit - 01 One More Time.flac", "Live Edit - 02 Aerodynamic.flac", "Live Edit - 03 Digital Love.flac"];
+  const result = matchAlbumReleaseFiles(discovery(), "Daft Punk - Discovery [FLAC]", files(names), "flac_preferred", { allowPartial: true });
+  assert.equal(result.matched, false);
+});
+
+test("a partial folder keeps qualifiers that resemble scene group suffixes", () => {
+  const names = ["02-daft_punk-aerodynamic-remix.flac"];
+  const result = matchAlbumReleaseFiles(discovery(), "Daft Punk - Discovery [FLAC]", files(names), "flac_preferred", { allowPartial: true });
+  assert.equal(result.matched, false);
+});
+
+test("shared prefixes can have different separator spacing", () => {
+  const names = [
+    "Daft Punk - Discovery - 01 One More Time.flac",
+    "Daft Punk  -  Discovery - 02 Aerodynamic.flac",
+    "Daft Punk - Discovery   -  03 Digital Love.flac",
+    "Daft Punk - Discovery - 04 Harder, Better, Faster, Stronger.flac",
+  ];
+  assert.deepEqual(matched(names), names);
+});

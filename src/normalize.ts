@@ -541,7 +541,7 @@ export interface ParsedTrackFilename {
  * - "03. Daft Punk - Harder, Better, Faster, Stronger.mp3"
  * - "102 - Aerodynamic.flac" (only when multi-disc)
  */
-export function parseTrackFilename(filePath: string, totalDiscs = 1): ParsedTrackFilename {
+export function parseTrackFilename(filePath: string, totalDiscs = 1, inferLayout = true): ParsedTrackFilename {
   const normalized = String(filePath || "").replace(/\\/g, "/");
   const segments = normalized.split("/").filter(Boolean);
   const fileName = segments[segments.length - 1] || normalized;
@@ -587,7 +587,7 @@ export function parseTrackFilename(filePath: string, totalDiscs = 1): ParsedTrac
 
   let vinyl: ParsedTrackFilename["vinyl"];
   let untitled = false;
-  if (track === null) {
+  if (inferLayout && track === null) {
     // Vinyl rips: "A1. Title", "B2 - Title", "C3 Title".
     const side = rest.match(/^([A-Ha-h])([1-9]\d?)(?:\s*[-._)\]]+\s*|\s+)(.+)$/);
     if (side) {
@@ -605,7 +605,7 @@ export function parseTrackFilename(filePath: string, totalDiscs = 1): ParsedTrac
   }
 
   // Scene names: "pink_floyd-speak_to_me-grp" (artist-title-group, underscores for spaces).
-  if (!/\s/.test(rest) && rest.includes("_") && /^[^-]+(?:-[^-]+){1,3}$/.test(rest)) {
+  if (inferLayout && track !== null && !/\s/.test(rest) && rest.includes("_") && /^[^-]+(?:-[^-]+){1,3}$/.test(rest)) {
     const parts = rest.split("-");
     const last = parts[parts.length - 1];
     const dropGroup = parts.length >= 3 && !last.includes("_") && last.length <= 12;

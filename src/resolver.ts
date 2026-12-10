@@ -805,15 +805,23 @@ export function matchAlbumReleaseFiles(
     return { dir, base: dot > 0 ? file.slice(0, dot) : file, ext: dot > 0 ? file.slice(dot) : "" };
   };
   const pathParts = audioFiles.map((af) => splitPath(af.file.path));
-  const sharedPrefix = audioFiles.length >= 3 ? sharedNamePrefix(pathParts.map((p) => p.base)) : "";
+  const sharedPrefix = sharedNamePrefix(pathParts.map((p) => p.base));
+  const prefixSegments = sharedPrefix ? sharedPrefix.trimEnd().split(/\s+-\s+/).length : 0;
+  const trimmedBases = pathParts.map((p) => p.base.split(/\s+-\s+/).slice(prefixSegments).join(" - "));
+  const exactPrefix = exactTitle(sharedPrefix);
+  const exactAlbum = exactTitle(album.title);
+  const artistPrefix = exactTitle(album.artistName);
+  const knownPrefix = exactPrefix === artistPrefix || exactPrefix === `${artistPrefix} ${exactAlbum}`;
+  const hasNumber = (base: string) => /^\d{1,3}(?:\s*[-._)\]]+\s*|\s+)/.test(base);
+  const useSharedPrefix = Boolean(sharedPrefix) && (!opts?.allowPartial || knownPrefix) && trimmedBases.every(hasNumber);
+  const bases = useSharedPrefix ? trimmedBases : pathParts.map((p) => p.base);
   const compactDiscTrack =
-    audioFiles.length >= 2 &&
-    pathParts.every((p) => /^[1-9]\d{2}(?:\s*[-._)\]]+\s*|\s+)/.test(p.base.slice(sharedPrefix.length)));
+    audioFiles.length >= 2 && bases.every((base) => /^1(?:0[1-9]|[1-9]\d)(?:\s*[-._)\]]+\s*|\s+)/.test(base));
   const parseDiscs = compactDiscTrack ? Math.max(2, album.discCount) : album.discCount;
 
   const parsedFiles = audioFiles.map((af, idx) => {
     const pp = pathParts[idx];
-    const parsed = parseTrackFilename(pp.dir + pp.base.slice(sharedPrefix.length) + pp.ext, parseDiscs);
+    const parsed = parseTrackFilename(pp.dir + bases[idx] + pp.ext, parseDiscs, !opts?.allowPartial);
     // If an archive member has no disc directory/prefix of its own (e.g. "01 - Track.flac" inside "CD2.rar"),
     // infer the disc number from the parent archive volume filename for scoring only — never mutate af.file.path.
     if (af.file.isArchiveMember && parsed.disc === null && af.file.archivePath) {
@@ -854,7 +862,15 @@ export function matchAlbumReleaseFiles(
   // Untagged rips ("Track01.flac") carry nothing but a number: trust it only when the release
   // has exactly the album's track count, so the numbers line up one to one.
   const numberOnlyRelease =
-    parsedFiles.length === canonicalCount && parsedFiles.every((pf) => pf.parsed.untitled && pf.parsed.track !== null);
+    !opts?.allowPartial && !album.recordingTarget && exactAlbum !== artistPrefix &&
+    parsedFiles.length === canonicalCount && parsedFiles.every((pf) => pf.parsed.untitled);
+  const position = (disc: number, track: number) => `${disc}:${track}`;
+  const numberedFiles = new Set(parsedFiles.map(({ parsed }) => position(parsed.disc ?? 1, parsed.track ?? 0)));
+  const useDiscNumbers = numberOnlyRelease && numberedFiles.size === canonicalCount &&
+    album.tracks.every((tr) => numberedFiles.has(position(tr.disc, tr.trackNumber)));
+  const useFlatNumbers = numberOnlyRelease && !useDiscNumbers &&
+    parsedFiles.every(({ parsed }) => parsed.disc === null) && numberedFiles.size === canonicalCount &&
+    album.tracks.every((_, i) => numberedFiles.has(position(1, i + 1)));
 
   const preparedTracks = album.tracks.map((tr) => {
     const cleanTitle = stripFeaturing(stripEditionSuffix(tr.title));
@@ -922,8 +938,12 @@ export function matchAlbumReleaseFiles(
         score -= 0.25;
       }
 
-      if (numberOnlyRelease && discMatches && (trackNumMatches || flatIndexMatches)) {
-        score += 0.2;
+      if (pf.parsed.untitled) {
+        const matchesPosition = useDiscNumbers
+          ? fileDisc === tr.disc && trackNumMatches
+          : useFlatNumbers && flatIndexMatches;
+        if (!matchesPosition) continue;
+        score = 0.55;
       }
 
       // 3. Duration vs file byte size sanity (0..0.10)
