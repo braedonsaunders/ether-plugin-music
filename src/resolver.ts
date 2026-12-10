@@ -29,6 +29,7 @@ import { getCuratedConcertById, type CuratedConcert } from "./concerts.ts";
 import {
   audioFormatOfPath,
   coreReleaseTitle,
+  stripJunkTitleTail,
   indexerQueryText,
   isArchivePath,
   isConcertExtraOrSamplePath,
@@ -2012,7 +2013,7 @@ export class AlbumResolver {
     incomplete?: boolean;
   } {
     const originalArtist = album.artistName.trim();
-    const originalTitle = stripEditionSuffix(album.title).trim();
+    const originalTitle = stripJunkTitleTail(stripEditionSuffix(album.title).trim());
     const cleanArtist = indexerQueryText(originalArtist) || originalArtist;
     const cleanAlbum = indexerQueryText(coreReleaseTitle(album.title)) || originalTitle;
     const primary = `${cleanArtist} ${cleanAlbum}`;

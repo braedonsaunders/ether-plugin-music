@@ -589,6 +589,22 @@ export function joinedArtistSpelling(artist: string): string {
 }
 
 /**
+ * A placeholder word upstream metadata left at the end of a title. The real case is a colon
+ * ("Римейкер: undefined", Deezer album 758425451), and a bracket form ("Track (null)") is just as
+ * unmistakable, so those two match in any case. A plain space or " - " before the word is also a
+ * real title ("Not Null", "Return to Null", "Song - Null"), so there ONLY the exact JavaScript
+ * literals `undefined`, `null`, `NaN` match, case-sensitively ("Song undefined" is stripped,
+ * capitalised real titles stay). A title that is only the word is never touched (lookbehind).
+ */
+const JUNK_TITLE_TAIL_RE = /(?<=\S)(?:\s*:\s*|\s*[\(\[]\s*)(?:undefined|null|NaN)\s*[\)\]]?\s*$/i;
+const JUNK_TITLE_TAIL_LITERAL_RE = /(?<=\S)(?:\s+[-\u2013\u2014]\s+|\s+)(?:undefined|null|NaN)\s*$/;
+
+/** The title without a trailing undefined/null/NaN placeholder (see above). */
+export function stripJunkTitleTail(title: string): string {
+  return title.replace(JUNK_TITLE_TAIL_RE, "").replace(JUNK_TITLE_TAIL_LITERAL_RE, "");
+}
+
+/**
  * An album or single title without "(feat. ...)", "[From ...]" and edition tags: what release
  * names carry, used for searching and for comparing titles.
  */
@@ -598,6 +614,7 @@ export function coreReleaseTitle(title: string): string {
   let prev = "";
   while (out !== prev) {
     prev = out;
+    out = stripJunkTitleTail(out);
     out = stripFeaturing(out)
       .replace(/\s*[\(\[]\s*(?:from|music\s+from|original|soundtrack|ost)\b[^\)\]]*[\)\]]\s*$/i, "")
       .trim();
