@@ -2786,7 +2786,6 @@ test("titles: a trailing undefined/null/NaN left by upstream metadata is dropped
 test("titles: real titles ending in the word Null/Undefined/NaN keep it", () => {
   for (const t of ["Not Null", "Return to Null", "Dividing by Null", "Hello Null", "Song - Null", "Song - Undefined", "Song: Null Island", "Song NaN Nation"]) {
     assert.equal(coreReleaseTitle(t), t);
-    assert.equal(coreReleaseTitle(t), t);
   }
   // The exact lowercase literals are junk after a plain space or a dash too.
   assert.equal(coreReleaseTitle("Song undefined"), "Song");
@@ -3361,3 +3360,77 @@ test("a partial folder serves only the tracks it names exactly", () => {
   assert.equal(single.matched, true);
   assert.deepEqual(Object.keys(single.tracks), ["tr-1"]);
 });
+
+test("partial source filenames preserve recording qualifiers and non-Latin letters", () => {
+  const album = sampleDiscoveryAlbum();
+  album.tracks = album.tracks.map((track, i) => ({
+    ...track,
+    title: ["Aerodynamic (Clean)", "Intro 夜", "夜", "Digital Love - Reprise"][i],
+  }));
+  const match = (path: string) => matchAlbumReleaseFiles(
+    album, "Daft Punk - Discovery [FLAC]", [{ index: 0, path, size: 30_000_000 }],
+    "flac_preferred", { allowPartial: true }
+  );
+  assert.equal(match("01 - Aerodynamic.flac").matched, false);
+  assert.equal(match("02 - Intro 朝.flac").matched, false);
+  assert.deepEqual(Object.keys(match("03 - 夜.flac").tracks), [album.tracks[2].id]);
+  assert.deepEqual(Object.keys(match("04 - Daft Punk - Digital Love - Reprise.flac").tracks), [album.tracks[3].id]);
+});
+
+test("all trailing placeholders are removed from the literal album query", () => {
+  const album = { ...sampleDiscoveryAlbum(), artistName: "Beyoncé", title: "Àlbum: undefined (null) NaN" };
+  const queries: string[] = [];
+  const resolver = resolverFor(album, (q) => {
+    if (q.kind === "indexer_search") queries.push(q.query!);
+    return { candidates: [] };
+  });
+  resolveUntilAnswered(resolver, trackItemFor(album, 0));
+  assert.ok(queries.includes("Beyoncé Àlbum"), queries.join(" | "));
+  assert.ok(queries.every((query) => !/undefined|null|NaN/.test(query)), queries.join(" | "));
+});
+
+test("verified MP3 Usenet stays ahead of a higher-scoring FLAC plugin copy", () => {
+  const album = sampleDiscoveryAlbum();
+  const usenet: SourceCandidate = { title: "Daft Punk - Discovery [MP3 320]", nzbUrl: "https://althub.test/api?t=get&id=1" };
+  const resolver = resolverFor(album, (q) => {
+    if (q.kind === "indexer_search") return { candidates: [pluginAlbum, usenet] };
+    if (q.kind === "release_files") {
+      const ext = q.candidate?.pluginRelease ? "flac" : "mp3";
+      const files = album.tracks.map((t, index) => ({ index, path: `${index + 1} - ${t.title}.${ext}`, size: 12_000_000 }));
+      return { candidates: [{ ...q.candidate!, files }] };
+    }
+    if (q.kind === "usenet_check") return { candidates: [{ nzbUrl: q.nzbUrl, usenetCheck: { available: true, checked: 4, missing: 0 } }] };
+    return { candidates: [] };
+  });
+  const { sources } = resolveUntilAnswered(resolver, trackItemFor(album, 0));
+  assert.deepEqual(sources.map((s) => s.release?.candidate?.pluginRelease?.id ?? s.release?.candidate?.nzbUrl), [usenet.nzbUrl, pluginAlbum.pluginRelease?.id]);
+});
+
+for (const ordinary of [
+  { title: "Daft Punk - Discovery [MP3 320]", nzbUrl: "https://althub.test/api?t=get&id=1" },
+  { title: "Daft Punk - Discovery [MP3 320]", infoHash: "a".repeat(40), cached: true },
+]) {
+  test(`a partial plugin folder only backs up its own tracks behind verified ${ordinary.nzbUrl ? "Usenet" : "debrid"}`, () => {
+    const album = sampleDiscoveryAlbum();
+    const indexes: number[] = [];
+    const resolver = resolverFor(album, (q) => {
+      if (q.kind === "indexer_search") return { candidates: [pluginAlbum, ordinary] };
+      if (q.kind === "release_files") {
+        const plugin = Boolean(q.candidate?.pluginRelease);
+        const files = album.tracks.map((t, index) => ({
+          index, path: `${index + 1} - ${t.title}.${plugin ? "flac" : "mp3"}`, size: 12_000_000,
+        }));
+        if (plugin) indexes.push(files[1].index);
+        return { candidates: [{ ...q.candidate!, files: plugin ? [files[1]] : files }] };
+      }
+      if (q.kind === "usenet_check") return { candidates: [{ nzbUrl: q.nzbUrl, usenetCheck: { available: true, checked: 4, missing: 0 } }] };
+      return { candidates: [] };
+    });
+    const covered = resolveUntilAnswered(resolver, trackItemFor(album, 1)).sources;
+    assert.deepEqual(covered.map((s) => Boolean(s.release?.candidate?.pluginRelease)), [false, true]);
+    assert.equal(covered[1].release?.fileIndex, 1);
+    const missing = resolveUntilAnswered(resolver, trackItemFor(album, 0)).sources;
+    assert.deepEqual(missing.map((s) => Boolean(s.release?.candidate?.pluginRelease)), [false]);
+    assert.deepEqual(indexes, [1]);
+  });
+}

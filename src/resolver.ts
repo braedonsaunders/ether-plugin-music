@@ -71,7 +71,7 @@ const MAX_USENET_PROBES = 5;
 const MAX_USENET_CHECKS_PER_ALBUM = 4;
 
 export function albumCacheKey(albumId: string): string {
-  return `alb_rel_v8:${albumId}`;
+  return `alb_rel_v9:${albumId}`;
 }
 
 function recordingPlanKey(isrc: string): string {
@@ -153,7 +153,7 @@ export function pickRecordingReleases(releases: MBRecordingRelease[], ownAlbumTi
 }
 
 function albumStageKey(albumId: string): string {
-  return `alb_stage_v7:${albumId}`;
+  return `alb_stage_v8:${albumId}`;
 }
 
 export function concertCacheKey(concertId: string): string {
@@ -748,6 +748,8 @@ export function matchAlbumReleaseFiles(
   }
 
   // Precompute normalized title forms ONCE per file & track (critical for 40-80 track box sets in WASM).
+  const exactTitle = (title: string) => indexerQueryText(title).toLowerCase();
+  const albumArtist = opts?.allowPartial ? exactTitle(album.artistName) : "";
   const parsedFiles = audioFiles.map((af) => {
     const parsed = parseTrackFilename(af.file.path, album.discCount);
     // If an archive member has no disc directory/prefix of its own (e.g. "01 - Track.flac" inside "CD2.rar"),
@@ -765,6 +767,7 @@ export function matchAlbumReleaseFiles(
     return {
       ...af,
       parsed,
+      exactFileTitle: opts?.allowPartial ? exactTitle(parsed.titleWithArtist) : "",
       guessNorm: normalizeText(parsed.titleGuess),
       cleanGuess,
       cleanGuessNorm: normalizeText(cleanGuess),
@@ -777,6 +780,8 @@ export function matchAlbumReleaseFiles(
     const cleanTitle = stripFeaturing(stripEditionSuffix(tr.title));
     return {
       tr,
+      exactTrackTitle: opts?.allowPartial ? exactTitle(tr.title) : "",
+      trackArtist: opts?.allowPartial ? exactTitle(tr.artistName) : "",
       titleNorm: normalizeText(tr.title),
       cleanTitle,
       cleanTitleNorm: normalizeText(cleanTitle),
@@ -788,7 +793,7 @@ export function matchAlbumReleaseFiles(
   const pairs: Pair[] = [];
 
   for (let ti = 0; ti < preparedTracks.length; ti++) {
-    const { tr, titleNorm, cleanTitle, cleanTitleNorm } = preparedTracks[ti];
+    const { tr, exactTrackTitle, trackArtist, titleNorm, cleanTitle, cleanTitleNorm } = preparedTracks[ti];
 
     for (let fi = 0; fi < parsedFiles.length; fi++) {
       const pf = parsedFiles[fi];
@@ -796,15 +801,20 @@ export function matchAlbumReleaseFiles(
 
       // 1. Title similarity (primary signal, 0..0.55) with O(1) exact-match fast path.
       let titleSim: number;
-      if (
+      if (opts?.allowPartial) {
+        // Keep recording qualifiers. The only optional filename prefix is a known artist.
+        const exactMatch = exactTrackTitle && (
+          pf.exactFileTitle === exactTrackTitle ||
+          (albumArtist && pf.exactFileTitle === `${albumArtist} ${exactTrackTitle}`) ||
+          (trackArtist && pf.exactFileTitle === `${trackArtist} ${exactTrackTitle}`)
+        );
+        if (!exactMatch) continue;
+        titleSim = 1.0;
+      } else if (
         (titleNorm && (titleNorm === pf.guessNorm || titleNorm === pf.cleanGuessNorm)) ||
         (cleanTitleNorm && (cleanTitleNorm === pf.cleanGuessNorm || cleanTitleNorm === pf.guessNorm))
       ) {
         titleSim = 1.0;
-      } else if (opts?.allowPartial) {
-        // A partial folder is taken on trust for the tracks it names, so a near miss is not
-        // enough: "Song (Holiday Ver.)" is not "Song (JUNGWON Ver.)", whatever their numbers say.
-        continue;
       } else {
         const simDirect = textSimilarity(tr.title, pf.parsed.titleGuess);
         const simClean = textSimilarity(cleanTitle, pf.cleanGuess);
@@ -1830,8 +1840,11 @@ export class AlbumResolver {
 
     // Probe candidate file lists within remaining step budget.
     while (stage.nextIdx < stage.preRanked.length) {
+      const { cand, score: preScore } = stage.preRanked[stage.nextIdx];
+      const isPlugin = isPluginCandidate(cand);
       const hasLossless = stage.verified.some((v) => v.qualityTier === "flac" || v.qualityTier === "flac24");
-      if (stage.verified.length >= MAX_CACHED_RELEASES && hasLossless) {
+      if (!isPlugin && stage.verified.length >= MAX_CACHED_RELEASES && hasLossless) {
+        if (this.jumpToPluginCopy(stage)) continue;
         break;
       }
       // Always allow at least 1 probe on a fresh continuation call; stop before blowing budget.
@@ -1844,13 +1857,8 @@ export class AlbumResolver {
         return { done: false, verifiedCount: 0 };
       }
 
-      const { cand, score: preScore } = stage.preRanked[stage.nextIdx];
-      // Ordinary releases rank first; one source-plugin copy is still probed behind them, so the host has a fallback
-      // when the ordinary copy fails at play time.
-      if (isPluginCandidate(cand) && stage.verified.some((release) => release.sourceKind !== "plugin")) {
-        if (stage.pluginProbed) break;
-        stage.pluginProbed = true;
-      }
+      const isFallbackProbe = isPlugin && this.hasFullOrdinaryRelease(stage);
+      if (isFallbackProbe && stage.pluginProbed) break;
       // Usenet release_files fetches an NZB over HTTP (1-3s), and unconfirmed Debrid probes
       // (Real-Debrid / AllDebrid / Debrid-Link) may invoke acquireOn (~0.5-1.5s); yield
       // cleanly if we already consumed part of the 5s route budget.
@@ -1859,11 +1867,12 @@ export class AlbumResolver {
         this.cache.set(albumStageKey(albumId), stage, STAGE_CACHE_TTL_MS);
         return { done: false, verifiedCount: 0 };
       }
-      if (!isUsenetCandidate(cand) && !cand.cached && this.env.now() - startMs >= 1500) {
+      if (!isPlugin && !isUsenetCandidate(cand) && !cand.cached && this.env.now() - startMs >= 1500) {
         if (stage.verified.length > 0) break;
         this.cache.set(albumStageKey(albumId), stage, STAGE_CACHE_TTL_MS);
         return { done: false, verifiedCount: 0 };
       }
+      if (isFallbackProbe) stage.pluginProbed = true;
       stage.nextIdx++;
       if (this.probeSingleCandidate(stage, cand, preScore, allowUsenetCheck, startMs)) {
         // Its usenet_check did not fit this slice: it runs first in the next one.
@@ -1886,6 +1895,7 @@ export class AlbumResolver {
         stage.preRanked
           .slice(stage.nextIdx)
           .some((x) =>
+            (isPlugin || !isPluginCandidate(x.cand)) &&
             classifyReleaseQuality(x.cand.title || "", undefined, this.settings.qualityPreference).lossless
           );
       if (
@@ -1904,8 +1914,14 @@ export class AlbumResolver {
    * Ordinary releases are verified and no source-plugin copy was probed yet: moves the stage to the first plugin
    * candidate (skipping the remaining ordinary ones) so exactly one plugin copy is probed behind them.
    */
+  private hasFullOrdinaryRelease(stage: ResolveStage): boolean {
+    return stage.verified.some((release) =>
+      release.sourceKind !== "plugin" && Object.keys(release.tracks).length >= stage.album.tracks.length
+    );
+  }
+
   private jumpToPluginCopy(stage: ResolveStage): boolean {
-    if (stage.pluginProbed || !stage.verified.some((release) => release.sourceKind !== "plugin")) return false;
+    if (stage.pluginProbed || !this.hasFullOrdinaryRelease(stage)) return false;
     const idx = stage.preRanked.findIndex((x, i) => i >= stage.nextIdx && isPluginCandidate(x.cand));
     if (idx < 0) return false;
     stage.nextIdx = idx;
@@ -1929,10 +1945,16 @@ export class AlbumResolver {
   }
 
   private finalizeAlbumResolution(albumId: string, stage: ResolveStage): { done: boolean; verifiedCount: number; retryInMs?: number; inconclusive?: boolean } {
-    stage.verified.sort((a, b) => b.score - a.score);
+    stage.verified.sort((a, b) =>
+      Number(a.sourceKind === "plugin") - Number(b.sourceKind === "plugin") || b.score - a.score
+    );
     let finalReleases: VerifiedAlbumRelease[];
     if (stage.verified.length > 0) {
-      finalReleases = stage.verified.slice(0, MAX_CACHED_RELEASES);
+      const ordinary = stage.verified.filter((release) => release.sourceKind !== "plugin");
+      const plugins = stage.verified.filter((release) => release.sourceKind === "plugin");
+      // The plugin probe has its own cap. Keep complementary folders even when
+      // they are the only copies of tracks missing from an ordinary release.
+      finalReleases = [...ordinary.slice(0, MAX_CACHED_RELEASES), ...plugins];
     } else {
       const archiveFallbacks = [...(stage.archiveFallbacks || [])].sort((a, b) => b.score - a.score);
       const debridFallbacks = [...(stage.debridFallbacks || [])].sort((a, b) => b.score - a.score);
@@ -2033,7 +2055,12 @@ export class AlbumResolver {
     incomplete?: boolean;
   } {
     const originalArtist = album.artistName.trim();
-    const originalTitle = stripJunkTitleTail(stripEditionSuffix(album.title).trim());
+    let originalTitle = album.title.trim();
+    let previousTitle: string;
+    do {
+      previousTitle = originalTitle;
+      originalTitle = stripJunkTitleTail(stripEditionSuffix(originalTitle));
+    } while (originalTitle !== previousTitle);
     const cleanArtist = indexerQueryText(originalArtist) || originalArtist;
     const cleanAlbum = indexerQueryText(coreReleaseTitle(album.title)) || originalTitle;
     const primary = `${cleanArtist} ${cleanAlbum}`;

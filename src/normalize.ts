@@ -474,6 +474,7 @@ export interface ParsedTrackFilename {
   disc: number | null;
   track: number | null;
   titleGuess: string;
+  titleWithArtist: string;
   baseName: string;
 }
 
@@ -530,7 +531,8 @@ export function parseTrackFilename(filePath: string, totalDiscs = 1): ParsedTrac
 
   // Strip leading "Artist - " if still present and there is a clear separator.
   // Keep full rest as well by only stripping if there's a " - " and right side is non-empty.
-  let titleGuess = rest.replace(/_/g, " ").trim();
+  const titleWithArtist = rest.replace(/_/g, " ").trim();
+  let titleGuess = titleWithArtist;
   const dashIdx = titleGuess.indexOf(" - ");
   if (dashIdx > 0 && dashIdx < titleGuess.length - 3) {
     // Often "Artist - Song Title"; keep the right-hand part for title similarity.
@@ -540,7 +542,7 @@ export function parseTrackFilename(filePath: string, totalDiscs = 1): ParsedTrac
     }
   }
 
-  return { disc, track, titleGuess, baseName };
+  return { disc, track, titleGuess, titleWithArtist, baseName };
 }
 
 export function validExternalId(id: string): string {
@@ -596,12 +598,19 @@ export function joinedArtistSpelling(artist: string): string {
  * literals `undefined`, `null`, `NaN` match, case-sensitively ("Song undefined" is stripped,
  * capitalised real titles stay). A title that is only the word is never touched (lookbehind).
  */
-const JUNK_TITLE_TAIL_RE = /(?<=\S)(?:\s*:\s*|\s*[\(\[]\s*)(?:undefined|null|NaN)\s*[\)\]]?\s*$/i;
-const JUNK_TITLE_TAIL_LITERAL_RE = /(?<=\S)(?:\s+[-\u2013\u2014]\s+|\s+)(?:undefined|null|NaN)\s*$/;
+const JUNK_TITLE_TAIL_RE = /(?<=\S)\s*(?::\s*(?:undefined|null|NaN)|\(\s*(?:undefined|null|NaN)\s*\)|\[\s*(?:undefined|null|NaN)\s*\])\s*$/i;
+const JUNK_TITLE_TAIL_LITERAL_RE = /(?<=\S)\s+(?:[-–—]\s+)?(?:undefined|null|NaN)\s*$/;
 
-/** The title without a trailing undefined/null/NaN placeholder (see above). */
+/** The title without trailing undefined/null/NaN placeholders. */
 export function stripJunkTitleTail(title: string): string {
-  return title.replace(JUNK_TITLE_TAIL_RE, "").replace(JUNK_TITLE_TAIL_LITERAL_RE, "");
+  let out = title;
+  let prev: string;
+  do {
+    prev = out;
+    out = out.replace(JUNK_TITLE_TAIL_RE, "");
+    if (out === prev) out = out.replace(JUNK_TITLE_TAIL_LITERAL_RE, "");
+  } while (out !== prev);
+  return out;
 }
 
 /**
