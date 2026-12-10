@@ -109,3 +109,15 @@ test("a Various Artists album is searched and matched by its title", () => {
   assert.equal(preScoreAlbumCandidate(candidate("Guardians.of.the.Galaxy.Awesome.Mix.Vol.1-OST-WEB-FLAC-2014"), album, "flac_preferred").accepted, true);
   assert.equal(preScoreAlbumCandidate(candidate("VA - Now Thats What I Call Music 88 (2014) [FLAC]"), album, "flac_preferred").accepted, false);
 });
+
+test("a release omitting a long subtitle reaches file verification", () => {
+  const album = albumOf("Daft Punk", "TRON: Legacy Original Motion Picture Soundtrack", 2010);
+  const release = (title: string) => ({ title, cached: true, infoHash: "abc", size: 300_000_000 });
+  assert.equal(preScoreAlbumCandidate(release("Daft Punk - TRON (2010) [FLAC]"), album, "flac_preferred").accepted, true);
+  assert.equal(preScoreAlbumCandidate(release("Daft Punk - TRONIC (2010) [FLAC]"), album, "flac_preferred").accepted, false);
+});
+
+test("Various Artists title checks distinguish non-Latin albums", () => {
+  const album = albumOf("Various Artists", "交響曲", 2010);
+  assert.equal(preScoreAlbumCandidate({ title: "VA - 別世界 [FLAC]", cached: true }, album, "flac_preferred").accepted, false);
+});

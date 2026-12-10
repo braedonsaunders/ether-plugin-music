@@ -472,6 +472,19 @@ export function selfTitledNeedsFileMatch(
   return years.length > 0 && albumYear > 0 && !yearNamed && !/remaster|reissue|anniversary/i.test(named);
 }
 
+function albumTitleWithoutSubtitle(title: string): string {
+  const core = coreReleaseTitle(title);
+  const short = core.split(/\s+[-–—:]\s+|:\s*|\s*[\(\[]/)[0].trim();
+  const words = indexerQueryText(short).toLowerCase();
+  return words.length >= 3 && words !== indexerQueryText(core).toLowerCase() ? short : "";
+}
+
+/** Compare full words, including letters and marks not covered by the legacy title scorer. */
+function containsTitlePhrase(release: string, title: string): boolean {
+  const phrase = indexerQueryText(title).toLowerCase();
+  return Boolean(phrase) && ` ${indexerQueryText(release).toLowerCase()} `.includes(` ${phrase} `);
+}
+
 /**
  * Score how well an indexer candidate title matches the canonical album BEFORE fetching file lists.
  */
@@ -525,14 +538,20 @@ export function preScoreAlbumCandidate(
   for (const tok of albumTokens) {
     if (relWords.has(tok) || normRel.includes(tok)) albumHits++;
   }
-  const albumRatio = albumTokens.length > 0 ? albumHits / albumTokens.length : (normRel.includes(normAlbum) ? 1 : 0);
+  const useUnicodeTitle = !normAlbum || /[^\x00-\x7f]/.test(indexerQueryText(cleanAlbum));
+  const albumRatio = useUnicodeTitle
+    ? Number(containsTitlePhrase(relTitle, cleanAlbum))
+    : albumTokens.length > 0 ? albumHits / albumTokens.length : Number(normRel.includes(normAlbum));
 
   if (artistRatio < 0.6) {
     return { accepted: false, score: 0.1, reasons: ["artist name mismatch"] };
   }
   // With no artist to confirm the match, a Various Artists album needs a closer title.
   if (albumRatio < (variousArtists ? 0.8 : 0.65)) {
-    return { accepted: false, score: 0.2, reasons: ["album title mismatch"] };
+    if (!containsTitlePhrase(relTitle, albumTitleWithoutSubtitle(album.title))) {
+      return { accepted: false, score: 0.2, reasons: ["album title mismatch"] };
+    }
+    reasons.push("subtitle omitted: check track files");
   }
 
   let score = qual.points * 0.45 + artistRatio * 20 + albumRatio * 25;
@@ -2139,9 +2158,9 @@ export class AlbumResolver {
     const primary = withArtist(cleanArtist, cleanAlbum);
     const original = withArtist(originalArtist, originalTitle);
     // "Title: Subtitle", "Title - Subtitle", "Title (Something)": release names often keep only the title.
-    const shortRaw = coreReleaseTitle(album.title).split(/\s+[-–—:]\s+|:\s*|\s*[\(\[]/)[0].trim();
+    const shortRaw = albumTitleWithoutSubtitle(album.title);
     const shortAlbum = indexerQueryText(shortRaw) || shortRaw;
-    const hasShort = normalizeText(shortAlbum).length >= 3 && normalizeText(shortAlbum) !== normalizeText(cleanAlbum);
+    const hasShort = Boolean(shortRaw);
     // A subtitle made of symbols leaves single letters once cleaned
     // which indexers match unpredictably and posts spell differently.
     // The plain title finds every spelling, so it goes first for such a title.
@@ -2181,7 +2200,7 @@ export class AlbumResolver {
       const pre = preScoreAlbumCandidate(cand, album, this.settings.qualityPreference, {
         allowUnconfirmedTorrent: true,
       });
-      return pre.accepted && pre.score >= 55;
+      return pre.accepted && pre.score >= 55 && !pre.reasons.includes("subtitle omitted: check track files");
     };
 
     const prioritizeForMemo = (cands: SourceCandidate[]): SourceCandidate[] => {
@@ -2461,7 +2480,9 @@ export class AlbumResolver {
 
     const needsAlbumFiles = selfTitledNeedsFileMatch(
       cand.title || "", normalizeText(album.artistName), normalizeText(coreReleaseTitle(album.title)), album.year
-    );
+    ) || preScoreAlbumCandidate(cand, album, this.settings.qualityPreference, {
+      allowUnconfirmedTorrent: true,
+    }).reasons.includes("subtitle omitted: check track files");
     const isUsenet = isUsenetCandidate(cand);
     const isPlugin = isPluginCandidate(cand);
     if (!isUsenet && !isPlugin && !isCached) return false;
