@@ -39,6 +39,7 @@ import {
   isConcertExtraOrSamplePath,
   isRejectedConcertVideoRelease,
   isRejectedReleaseForRequest,
+  coversRequestedArtist,
   isVariousArtists,
   joinedArtistSpelling,
   normalizeText,
@@ -535,7 +536,9 @@ export function preScoreAlbumCandidate(
   const variousArtists = isVariousArtists(album.artistName);
   // A "Various Artists" album is a compilation whatever Deezer calls it: "VA-" and
   // "Various Artists" in a release name are what it should look like, not a reason to reject.
-  const rej = isRejectedReleaseForRequest(relTitle, album.title, variousArtists ? "compilation" : album.releaseType);
+  const rej = isRejectedReleaseForRequest(relTitle, album.title, variousArtists ? "compilation" : album.releaseType, {
+    artistName: album.artistName,
+  });
   if (rej.rejected) {
     return { accepted: false, score: 0, reasons: [rej.reason || "rejected release type"] };
   }
@@ -3086,6 +3089,8 @@ export class AlbumResolver {
     const hints = (item.hints || {}) as Record<string, unknown>;
     const durationSec = Number(hints.durationSec || item.fields?.duration || 0) || undefined;
     const sources: PlayableSource[] = [];
+    // A record saved before the cover check may hold "X Sings <this artist>": never served.
+    const coverOf = String(hints.artistName || item.fields?.artistName || "").trim();
 
     const indexes = [...releases.keys()].sort(
       (a, b) => this.releasePriority(releases[a].sourceKind) - this.releasePriority(releases[b].sourceKind),
@@ -3094,6 +3099,7 @@ export class AlbumResolver {
       const rel = releases[i];
       if (this.releasePriority(rel.sourceKind) < 0) continue;
       if (excluded.has(rel.releaseId) || excluded.has(`src-${i}-${rel.releaseId}`)) continue;
+      if (coverOf && coversRequestedArtist(String(rel.candidate?.title || ""), coverOf)) continue;
       const trackMap = rel.tracks[item.id];
       if (!trackMap) continue;
 
