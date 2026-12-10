@@ -164,8 +164,13 @@ function concertStageKey(concertId: string): string {
 }
 
 export function searchMemoKey(entityId: string, query: string): string {
-  const norm = normalizeText(query).slice(0, 96) || query.trim().toLowerCase().slice(0, 96);
-  return `sq_v2:${entityId}:${norm}`;
+  // Indexers can distinguish literal punctuation and accents, even when the title matcher folds them.
+  const spelling = query.trim();
+  let hash = 0x811c9dc5;
+  for (let i = 0; i < spelling.length; i++) {
+    hash = Math.imul(hash ^ spelling.charCodeAt(i), 0x01000193);
+  }
+  return `sq_v2:${entityId}:${normalizeText(spelling).slice(0, 64)}:${(hash >>> 0).toString(16)}`;
 }
 
 interface SearchQueryMemo {
@@ -2004,14 +2009,14 @@ export class AlbumResolver {
     const cleanAlbum = indexerQueryText(coreReleaseTitle(album.title)) || originalTitle;
     const primary = `${cleanArtist} ${cleanAlbum}`;
     const original = `${originalArtist} ${originalTitle}`;
-    const queries = [primary];
+    const queries: Array<{ text: string; broader?: string }> = [{ text: primary }];
     // Some releases use a joined spelling such as ACDC. Other indexers need the catalogue's spelling.
     const joinedArtist = joinedArtistSpelling(originalArtist);
-    if (joinedArtist) queries.push(`${joinedArtist} ${cleanAlbum}`);
-    if (original !== primary) queries.push(original);
+    if (joinedArtist) queries.push({ text: `${joinedArtist} ${cleanAlbum}` });
+    if (original !== primary) queries.push({ text: original });
     if (album.year > 0) {
-      queries.push(`${primary} ${album.year}`);
-      if (original !== primary) queries.push(`${original} ${album.year}`);
+      queries.push({ text: `${primary} ${album.year}`, broader: primary });
+      if (original !== primary) queries.push({ text: `${original} ${album.year}`, broader: original });
     }
 
     const interactive = budgetMs <= RESOLVE_STEP_BUDGET_MS;
@@ -2045,10 +2050,8 @@ export class AlbumResolver {
     // Always run query variants strictly sequentially; stop at the first query that yields
     // a well-matched release, and skip strictly narrower variants after a 0-result broader query.
     for (let qi = 0; qi < queries.length; qi++) {
-      const q = queries[qi];
-      if (album.year > 0 && q.endsWith(` ${album.year}`) && emptyQueries.has(q.slice(0, -(`${album.year}`.length + 1)))) {
-        continue;
-      }
+      const { text: q, broader } = queries[qi];
+      if (broader && emptyQueries.has(broader)) continue;
       const elapsed = this.env.now() - startMs;
       if (qi > 0 && interactive) {
         if (elapsed >= 1400) {

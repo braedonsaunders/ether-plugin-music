@@ -7,6 +7,7 @@ import type {
   KindResolveRequest,
   SourceCandidate,
   SourceQuery,
+  ReleaseMember,
 } from "./types.ts";
 import { KVCache, isHostFaultOrAbort } from "./kv.ts";
 import { createHandler } from "./index.ts";
@@ -2794,6 +2795,8 @@ test("search text: punctuation and accents in names, and tags a release name nev
 
 test("search preserves combining marks and retries an original spelling", () => {
   assert.equal(indexerQueryText("ज़िंदगी"), "ज़िंदगी");
+  assert.equal(indexerQueryText("Beyonce\u0301"), "Beyonce");
+  assert.notEqual(searchMemoKey("album", "Beyonce ज़िंदगी"), searchMemoKey("album", "Beyoncé ज़िंदगी"));
   const album: CanonicalAlbum = { ...sampleDiscoveryAlbum(), artistName: "Beyoncé", title: "ज़िंदगी" };
   const queries: string[] = [];
   const resolver = resolverFor(album, (q) => {
@@ -2918,7 +2921,7 @@ function archiveAlbum(id: string, artist: string, title: string, trackTitles: st
   };
 }
 
-function archiveFallbackSources(album: CanonicalAlbum, title: string, totalBytes: number, idx: number) {
+function archiveFallbackSources(album: CanonicalAlbum, title: string, totalBytes: number, idx: number, member?: ReleaseMember) {
   const cand: SourceCandidate = { title, nzbUrl: "https://althub.test/api?t=get&id=55", indexer: "altHUB", size: totalBytes };
   const half = Math.floor(totalBytes / 2);
   const resolver = resolverFor(album, (q) => {
@@ -2929,7 +2932,7 @@ function archiveFallbackSources(album: CanonicalAlbum, title: string, totalBytes
           {
             ...q.candidate!,
             files: [
-              { index: 0, path: "rel.part01.rar", size: half },
+              { index: 0, path: "rel.part01.rar", size: half, members: member ? [member] : undefined },
               { index: 1, path: "rel.part02.rar", size: totalBytes - half },
             ],
           },
@@ -2954,6 +2957,9 @@ test("archive fallback: scopes a named single and preserves low-bitrate albums",
   assert.equal(archiveSingleTrackOf(kimo, kimoTitle), kimo.tracks[0].id);
   assert.equal(archiveFallbackSources(kimo, kimoTitle, 50_000_000, 4), 0, "other tracks refused");
   assert.equal(archiveFallbackSources(kimo, kimoTitle, 50_000_000, 0), 1, "the matching track still gets it");
+  const member = { index: 0, path: "01 - Theater Of Dreams.flac", size: 38_000_000, stored: true };
+  assert.equal(archiveFallbackSources(kimo, kimoTitle, 50_000_000, 4, member), 0, "one stored track accounts for most archive bytes");
+  assert.equal(archiveFallbackSources(kimo, kimoTitle, 200_000_000, 4, member), 1, "the remaining volumes can hold the album");
 
   // Must accept.
   const thriller = archiveAlbum("al-thr", "Michael Jackson", "Thriller", ["Wanna Be Startin Somethin", "Baby Be Mine", "The Girl Is Mine", "Thriller", "Beat It", "Billie Jean", "Human Nature", "PYT", "The Lady In My Life"], 280);

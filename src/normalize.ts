@@ -556,7 +556,7 @@ export function validExternalId(id: string): string {
  * spaces ("AC/DC" -> "AC DC", "Beyoncé" -> "Beyonce"). Letters of other scripts are kept.
  */
 export function indexerQueryText(input: string): string {
-  return String(input || "")
+  return String(input || "").normalize("NFC")
     .replace(/[Ææ]/g, "ae")
     .replace(/[Œœ]/g, "oe")
     .replace(/[Øø]/g, "o")
