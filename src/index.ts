@@ -257,9 +257,9 @@ export function createHandler(env?: HostEnv, subsonicHost?: () => import("./subs
       if (resolving) {
         const resolveReq = body as KindResolveRequest;
         const resolveAt = host.now();
-        if (!tracing) return { status: 200, body: resolver.resolve(resolveReq, deadlineBudgetMs(req.headers, resolveAt)) };
+        if (!tracing) return resolver.resolveHttp(resolveReq, deadlineBudgetMs(req.headers, resolveAt));
         try {
-          return { status: 200, body: resolver.resolve(resolveReq, deadlineBudgetMs(req.headers, resolveAt)) };
+          return resolver.resolveHttp(resolveReq, deadlineBudgetMs(req.headers, resolveAt));
         } finally {
           const finishedAt = host.now();
           const { readMs, reads, writeMs, writes } = cache.timing;
