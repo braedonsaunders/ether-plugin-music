@@ -42,6 +42,23 @@ export function stripEditionSuffix(title: string): string {
   return out || String(title || "").trim();
 }
 
+const ROMAN: Record<string, number> = { i: 1, ii: 2, iii: 3, iv: 4, v: 5, vi: 6, vii: 7, viii: 8, ix: 9, x: 10 };
+
+/**
+ * Volume and part numbers in a title ("Awesome Mix Vol. 1", "Part II", "Chapter 3"), as numbers.
+ * Title-word matching ignores one-character words, so "Vol 1" and "Vol 2" otherwise look the same.
+ */
+export function seriesNumbers(title: string): number[] {
+  const norm = normalizeText(title);
+  const out = new Set<number>();
+  for (const m of norm.matchAll(/\b(?:vol|volume|part|pt|chapter|chap|ch|episode|ep|act|book|no)\s+(\d{1,3}|[ivx]{1,4})\b/g)) {
+    const raw = m[1];
+    const n = /^\d+$/.test(raw) ? Number(raw) : ROMAN[raw];
+    if (n) out.add(n);
+  }
+  return Array.from(out);
+}
+
 /**
  * Strip "(feat. ...)" / "(ft. ...)" / "(with ...)" from track titles for matching against release filenames.
  */
