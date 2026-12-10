@@ -3096,7 +3096,7 @@ test("a source plugin's release that does not hold the track is not served", () 
 });
 
 for (const format of ["flac", "mp3"]) {
-  test(`verified Usenet ${format} remains ahead of a source plugin release`, () => {
+  test(`verified Usenet ${format} remains ahead of a source plugin release, which is listed behind it`, () => {
     const album = sampleDiscoveryAlbum();
     const files = album.tracks.map((t, i) => ({ index: i, path: `${String(i + 1).padStart(2, "0")} - ${t.title}.${format}`, size: 30_000_000 }));
     const usenet: SourceCandidate = { title: `Daft Punk - Discovery (2001) [${format === "flac" ? "FLAC" : "MP3 320"}]`, nzbUrl: "https://althub.test/api?t=get&id=1", indexer: "altHUB", size: 130_000_000 };
@@ -3111,11 +3111,74 @@ for (const format of ["flac", "mp3"]) {
       return { candidates: [] };
     });
     const res = resolveUntilAnswered(resolver, trackItemFor(album, 0));
-    assert.equal(res.sources.length, 1);
-    assert.ok(res.sources[0].release?.candidate?.nzbUrl, "the Usenet release is the one offered");
-    assert.deepEqual(asked, ["usenet"]);
+    assert.ok(res.sources[0].release?.candidate?.nzbUrl, "the Usenet release is the one offered first");
+    assert.deepEqual(asked, ["usenet", "plugin"], "the plugin copy is probed after the Usenet one");
+    assert.equal(res.sources.length, 2, "the plugin copy is kept as the fallback");
+    assert.ok(res.sources[1].release?.candidate?.pluginRelease, "listed after the Usenet copy");
   });
 }
+
+test("with several Usenet candidates, the first verified one answers, the others are skipped and one plugin copy follows", () => {
+  const album = sampleDiscoveryAlbum();
+  const files = album.tracks.map((t, i) => ({ index: i, path: `${String(i + 1).padStart(2, "0")} - ${t.title}.flac`, size: 30_000_000 }));
+  const usenets: SourceCandidate[] = [1, 2, 3].map((n) => ({ title: `Daft Punk - Discovery (2001) [FLAC] ${n}`, nzbUrl: `https://althub.test/api?t=get&id=${n}`, indexer: "altHUB", size: 130_000_000 - n }));
+  const listed: string[] = [];
+  const resolver = resolverFor(album, (q) => {
+    if (q.kind === "indexer_search") return { candidates: [pluginAlbum, ...usenets] };
+    if (q.kind === "release_files") {
+      listed.push(q.candidate?.pluginRelease ? "plugin" : "usenet");
+      return { candidates: [{ ...q.candidate!, files }] };
+    }
+    if (q.kind === "usenet_check") return { candidates: [{ nzbUrl: q.nzbUrl, usenetCheck: { available: true, checked: 4, missing: 0 } }] };
+    return { candidates: [] };
+  });
+  const res = resolveUntilAnswered(resolver, trackItemFor(album, 0));
+  assert.deepEqual(listed, ["usenet", "plugin"], "other Usenet candidates are not probed");
+  assert.ok(res.sources[0].release?.candidate?.nzbUrl, "Usenet first");
+  assert.ok(res.sources[res.sources.length - 1].release?.candidate?.pluginRelease, "plugin copy after it");
+});
+
+test("a failed plugin probe behind a verified Usenet release does not lead to a second plugin probe", () => {
+  const album = sampleDiscoveryAlbum();
+  const files = album.tracks.map((t, i) => ({ index: i, path: `${String(i + 1).padStart(2, "0")} - ${t.title}.flac`, size: 30_000_000 }));
+  const usenet: SourceCandidate = { title: "Daft Punk - Discovery (2001) [FLAC]", nzbUrl: "https://althub.test/api?t=get&id=1", indexer: "altHUB", size: 130_000_000 };
+  const second: SourceCandidate = { ...pluginAlbum, pluginRelease: { plugin: "community.example-source", id: "def456" } };
+  let pluginListings = 0;
+  const resolver = resolverFor(album, (q) => {
+    if (q.kind === "indexer_search") return { candidates: [pluginAlbum, second, usenet] };
+    if (q.kind === "release_files") {
+      if (q.candidate?.pluginRelease) { pluginListings++; return { candidates: [{ ...q.candidate, files: [] }] }; }
+      return { candidates: [{ ...q.candidate!, files }] };
+    }
+    if (q.kind === "usenet_check") return { candidates: [{ nzbUrl: q.nzbUrl, usenetCheck: { available: true, checked: 4, missing: 0 } }] };
+    return { candidates: [] };
+  });
+  const res = resolveUntilAnswered(resolver, trackItemFor(album, 0));
+  assert.equal(pluginListings, 1, "one plugin probe only");
+  assert.equal(res.sources.length, 1);
+  assert.ok(res.sources[0].release?.candidate?.nzbUrl);
+});
+
+test("at most one source plugin copy is listed behind a verified Usenet release", () => {
+  const album = sampleDiscoveryAlbum();
+  const files = album.tracks.map((t, i) => ({ index: i, path: `${String(i + 1).padStart(2, "0")} - ${t.title}.flac`, size: 30_000_000 }));
+  const usenet: SourceCandidate = { title: "Daft Punk - Discovery (2001) [FLAC]", nzbUrl: "https://althub.test/api?t=get&id=1", indexer: "altHUB", size: 130_000_000 };
+  const second: SourceCandidate = { ...pluginAlbum, pluginRelease: { plugin: "community.example-source", id: "def456" } };
+  let pluginListings = 0;
+  const resolver = resolverFor(album, (q) => {
+    if (q.kind === "indexer_search") return { candidates: [pluginAlbum, second, usenet] };
+    if (q.kind === "release_files") {
+      if (q.candidate?.pluginRelease) pluginListings++;
+      return { candidates: [{ ...q.candidate!, files }] };
+    }
+    if (q.kind === "usenet_check") return { candidates: [{ nzbUrl: q.nzbUrl, usenetCheck: { available: true, checked: 4, missing: 0 } }] };
+    return { candidates: [] };
+  });
+  const res = resolveUntilAnswered(resolver, trackItemFor(album, 0));
+  assert.equal(pluginListings, 1, "only one plugin copy is probed");
+  assert.equal(res.sources.filter((x) => x.release?.candidate?.pluginRelease).length, 1);
+  assert.ok(res.sources[0].release?.candidate?.nzbUrl, "Usenet first");
+});
 
 test("a source plugin's release is still listed when 8 other candidates do not verify, and they keep the usual cap", () => {
   const album = sampleDiscoveryAlbum();
