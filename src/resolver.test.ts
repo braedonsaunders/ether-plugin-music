@@ -3463,3 +3463,57 @@ test("an aborted optional plugin listing cannot discard the verified album", () 
   assert.deepEqual(sources.map((s) => s.release?.candidate?.infoHash), [ordinary.infoHash]);
   assert.equal(pluginListings, 1);
 });
+
+test("a cover album of the requested artist is rejected even when its name holds the album title", () => {
+  const album = { artistName: "The Beatles", title: "Abbey Road", year: 1969, releaseType: "album" as const, durationSec: 2820 };
+  const accepts = (title: string) => preScoreAlbumCandidate({ title, nzbUrl: "https://x.test/1", indexer: "x" }, album, "flac_preferred").accepted;
+  for (const cover of [
+    "Roberta Flack Sings The Beatles - Abbey Road (2004) FLAC",
+    "Songs of The Beatles - Abbey Road FLAC",
+  ]) assert.equal(accepts(cover), false, cover);
+  assert.equal(accepts("The Beatles - Abbey Road (1969) [FLAC]"), true);
+});
+
+test("a cover phrase rejects only when the requested artist is the one covered", () => {
+  const rejects = (rel: string, artistName: string) => isRejectedReleaseForRequest(rel, "Some Album", "album", { artistName }).rejected;
+  for (const [rel, artist] of [
+    ["Roberta Flack Sings The Beatles", "The Beatles"],
+    ["Let It Be Roberta (Roberta Flack Sings The Beatles)", "The Beatles"],
+    ["X Sings Beatles", "The Beatles"],
+    ["The Music of The Beatles FLAC", "The Beatles"],
+    ["Bobby Darin Sings the Ray Charles Songbook", "Ray Charles"],
+    ["X Plays Queen - Greatest Hits", "Queen"],
+    ["X Sings The Beatles Vol. 2", "The Beatles"],
+  ] as const) assert.equal(rejects(rel, artist), true, rel);
+  for (const [rel, artist] of [
+    ["Roberta Flack Sings Love Songs", "Love"],
+    ["X Sings Queen of Soul", "Queen"],
+    ["X Sings Yes Please", "Yes"],
+    ["Nina Simone Sings the Blues", "Nina Simone"],
+    ["Nina.Simone.Sings.The.Blues", "Nina Simone"],
+    ["Bobby Darin Sings the Ray Charles Songbook", "Bobby Darin"],
+    ["Billie Holiday - Lady Sings The Blues", "Billie Holiday"],
+  ] as const) assert.equal(rejects(rel, artist), false, rel);
+  // without an artist the rule does not apply
+  assert.equal(isRejectedReleaseForRequest("Roberta Flack Sings The Beatles", "Some Album", "album").rejected, false);
+});
+
+test("a cover release already in the album record (saved before the cover check) is never served", () => {
+  const { album, item, resolver, cache, first } = hostRefusedRig(1);
+  const record = cache.get<any>(albumCacheKey(album.id));
+  const cover = {
+    ...record.releases[0],
+    releaseId: "nzb:https://althub.test/cover.nzb",
+    candidate: { ...record.releases[0].candidate, title: "Other Singer Sings Daft Punk (2012) FLAC" },
+  };
+  cache.set(albumCacheKey(album.id), { ...record, releases: [cover, ...record.releases] }, 60_000);
+  const ids = resolver.resolve({ item }).sources.map((s) => s.id);
+  assert.deepEqual(ids, [first.sources[0].id]);
+});
+
+test("cover albums: a requested album whose own title names its artist that way is not a cover", () => {
+  const r = isRejectedReleaseForRequest("Various - Songs Of Leonard Cohen (2004) [FLAC]", "Songs of Leonard Cohen", "album", {
+    artistName: "Leonard Cohen",
+  });
+  assert.equal(r.rejected, false);
+});
