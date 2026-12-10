@@ -505,6 +505,10 @@ export interface ParsedTrackFilename {
   titleGuess: string;
   titleWithArtist: string;
   baseName: string;
+  /** Vinyl side position ("A1", "B2"): numbered in side order once all files are known. */
+  vinyl?: { side: string; n: number };
+  /** The name carries no title ("Track01", "Audio Track 3"): only its number can match. */
+  untitled?: boolean;
 }
 
 /**
@@ -558,6 +562,34 @@ export function parseTrackFilename(filePath: string, totalDiscs = 1): ParsedTrac
     }
   }
 
+  let vinyl: ParsedTrackFilename["vinyl"];
+  let untitled = false;
+  if (track === null) {
+    // Vinyl rips: "A1. Title", "B2 - Title", "C3 Title".
+    const side = rest.match(/^([A-Ha-h])([1-9]\d?)(?:\s*[-._)\]]+\s*|\s+)(.+)$/);
+    if (side) {
+      vinyl = { side: side[1].toUpperCase(), n: Number(side[2]) };
+      rest = side[3].trim();
+    } else {
+      // Untagged rips: "Track01", "Track 1", "Audio Track 03", "Piste 4".
+      const bare = rest.match(/^(?:audio\s*)?(?:track|trk|piste|titel|pista|song)\s*[-_.]?\s*(\d{1,3})$/i);
+      if (bare) {
+        track = Number(bare[1]);
+        rest = "";
+        untitled = true;
+      }
+    }
+  }
+
+  // Scene names: "pink_floyd-speak_to_me-grp" (artist-title-group, underscores for spaces).
+  if (!/\s/.test(rest) && rest.includes("_") && /^[^-]+(?:-[^-]+){1,3}$/.test(rest)) {
+    const parts = rest.split("-");
+    const last = parts[parts.length - 1];
+    const dropGroup = parts.length >= 3 && !last.includes("_") && last.length <= 12;
+    const titleParts = parts.slice(1, dropGroup ? -1 : undefined);
+    if (titleParts.length > 0) rest = titleParts.join(" - ");
+  }
+
   // Strip leading "Artist - " if still present and there is a clear separator.
   // Keep full rest as well by only stripping if there's a " - " and right side is non-empty.
   const titleWithArtist = rest.replace(/_/g, " ").trim();
@@ -571,7 +603,34 @@ export function parseTrackFilename(filePath: string, totalDiscs = 1): ParsedTrac
     }
   }
 
-  return { disc, track, titleGuess, titleWithArtist, baseName };
+  return { disc, track, titleGuess, titleWithArtist, baseName, ...(vinyl ? { vinyl } : {}), ...(untitled ? { untitled } : {}) };
+}
+
+/**
+ * The " - "-separated leading segments every name shares ("Artist - Album - " on Bandcamp
+ * downloads, "Artist - " on many rips), so they can be removed before reading track numbers.
+ * At least one segment must remain after the shared ones.
+ */
+export function sharedNamePrefix(baseNames: string[]): string {
+  if (baseNames.length < 2) return "";
+  const split = baseNames.map((b) => b.split(/\s+-\s+/));
+  let k = 0;
+  for (;;) {
+    const seg = split[0][k];
+    if (seg === undefined) break;
+    if (!split.every((parts) => parts.length > k + 1 && parts[k].toLowerCase() === seg.toLowerCase())) break;
+    k++;
+  }
+  if (k === 0) return "";
+  const first = baseNames[0];
+  // Re-find the exact prefix text (separators may differ in spacing).
+  let idx = 0;
+  for (let i = 0; i < k; i++) {
+    const m = first.slice(idx).match(/\s+-\s+/);
+    if (!m || m.index === undefined) return "";
+    idx += m.index + m[0].length;
+  }
+  return first.slice(0, idx);
 }
 
 export function validExternalId(id: string): string {
