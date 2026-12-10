@@ -191,6 +191,8 @@ export interface KindResolveRequest {
   source?: string;
   client?: {
     exclude?: string[];
+    /** Subset of exclude that Ether refused while opening the copy (Ether 0.3.30 and later; optional). */
+    host_refused?: string[];
     [key: string]: unknown;
   };
 }
