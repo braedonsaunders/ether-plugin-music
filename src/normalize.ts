@@ -311,6 +311,18 @@ export function computeAlbumOrderIndex(
   return tierBase + popOffset;
 }
 
+const VARIOUS_ARTISTS_RE =
+  /^(?:various(?:\s+artists?)?|va|v\.\s*a\.?|varios(?:\s+artistas)?|artistes?\s+divers|verschiedene(?:\s+interpreten)?|vari(?:\s+artisti)?|diversos(?:\s+artistas)?|multi[- ]?interpr[eè]tes)$/i;
+
+/**
+ * Deezer files soundtracks and multi-artist compilations under a "Various Artists" artist.
+ * Release names drop that artist or shorten it to "VA", so these albums are searched and
+ * matched on the album title alone.
+ */
+export function isVariousArtists(artistName: string): boolean {
+  return VARIOUS_ARTISTS_RE.test(String(artistName || "").trim());
+}
+
 /**
  * Determine whether a candidate release name from an indexer looks like a compilation,
  * discography, box set, live bootleg, tribute, karaoke, or non-studio pack that must be
