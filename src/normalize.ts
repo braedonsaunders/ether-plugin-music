@@ -566,7 +566,7 @@ export function indexerQueryText(input: string): string {
     .replace(/(?<=\p{L})\$(?=\p{L})/gu, "S")
     .replace(/(?<=\p{L})!(?=\p{L})/gu, "i")
     .replace(/['’`´]/g, "")
-    .replace(/[^\p{L}\p{N}]+/gu, " ")
+    .replace(/[^\p{L}\p{M}\p{N}]+/gu, " ")
     .trim();
 }
 

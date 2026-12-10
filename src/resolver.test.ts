@@ -2531,6 +2531,18 @@ test("search text: punctuation and accents in names, and tags a release name nev
   assert.equal(coreReleaseTitle("Discovery"), "Discovery");
 });
 
+test("search preserves combining marks and retries an original spelling", () => {
+  assert.equal(indexerQueryText("ज़िंदगी"), "ज़िंदगी");
+  const album: CanonicalAlbum = { ...sampleDiscoveryAlbum(), artistName: "Beyoncé", title: "ज़िंदगी" };
+  const queries: string[] = [];
+  const resolver = resolverFor(album, (q) => {
+    if (q.kind === "indexer_search") queries.push(q.query || "");
+    return { candidates: [] };
+  });
+  resolver.resolve({ item: trackItemFor(album, 0) });
+  assert.deepEqual(queries.slice(0, 2), ["Beyonce ज़िंदगी", "Beyoncé ज़िंदगी"]);
+});
+
 test("an artist name with punctuation is searched as words, then as one word", () => {
   const album: CanonicalAlbum = { ...sampleDiscoveryAlbum(), id: "al-9410086", artistName: "AC/DC", title: "Highway to Hell", year: 1979 };
   const queries: string[] = [];

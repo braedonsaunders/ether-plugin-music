@@ -1742,27 +1742,26 @@ export class AlbumResolver {
     deferredInFlight: boolean;
     incomplete?: boolean;
   } {
-    // Indexers match words: punctuation and accents in a name ("AC/DC", "Beyoncé") and tags a
-    // release name never carries ("(feat. ...)", "[From ...]") make a query match little or nothing.
-    const cleanArtist = indexerQueryText(album.artistName) || album.artistName.trim();
-    const cleanAlbum = indexerQueryText(coreReleaseTitle(album.title)) || stripEditionSuffix(album.title).trim();
-    // Primary query without year captures both "(2001)" and undated album packs in ONE search;
-    // only fall back sequentially to the year-scoped variant when the primary returned noisy
-    // non-matching results and no well-matched release has been found yet.
-    const queries: string[] = [`${cleanArtist} ${cleanAlbum}`];
-    // "ACDC" beside "AC DC": some indexers only match the spelling a release name uses.
-    const joinedArtist = joinedArtistSpelling(album.artistName);
-    if (joinedArtist) {
-      queries.push(`${joinedArtist} ${cleanAlbum}`);
-    }
+    const originalArtist = album.artistName.trim();
+    const originalTitle = stripEditionSuffix(album.title).trim();
+    const cleanArtist = indexerQueryText(originalArtist) || originalArtist;
+    const cleanAlbum = indexerQueryText(coreReleaseTitle(album.title)) || originalTitle;
+    const primary = `${cleanArtist} ${cleanAlbum}`;
+    const original = `${originalArtist} ${originalTitle}`;
+    const queries = [primary];
+    // Some releases use a joined spelling such as ACDC. Other indexers need the catalogue's spelling.
+    const joinedArtist = joinedArtistSpelling(originalArtist);
+    if (joinedArtist) queries.push(`${joinedArtist} ${cleanAlbum}`);
+    if (original !== primary) queries.push(original);
     if (album.year > 0) {
-      queries.push(`${cleanArtist} ${cleanAlbum} ${album.year}`);
+      queries.push(`${primary} ${album.year}`);
+      if (original !== primary) queries.push(`${original} ${album.year}`);
     }
 
     const interactive = budgetMs <= RESOLVE_STEP_BUDGET_MS;
     const byRef = new Map<string, SourceCandidate>();
     const rawCandidates: SourceCandidate[] = [];
-    const emptyQueries: string[] = [];
+    const emptyQueries = new Set<string>();
     let hasWellMatched = false;
     let totalRawFromIndexer = 0;
     let incomplete = false;
@@ -1789,7 +1788,7 @@ export class AlbumResolver {
     // a well-matched release, and skip strictly narrower variants after a 0-result broader query.
     for (let qi = 0; qi < queries.length; qi++) {
       const q = queries[qi];
-      if (emptyQueries.some((prev) => isStrictlyNarrowerQuery(prev, q))) {
+      if (album.year > 0 && q.endsWith(` ${album.year}`) && emptyQueries.has(q.slice(0, -(`${album.year}`.length + 1)))) {
         continue;
       }
       const elapsed = this.env.now() - startMs;
@@ -1820,7 +1819,7 @@ export class AlbumResolver {
       totalRawFromIndexer += res.rawCount;
       if (res.incomplete) incomplete = true;
       if (res.rawCount === 0) {
-        emptyQueries.push(q);
+        emptyQueries.add(q);
       }
       for (const c of res.candidates) {
         const ref = candidateRefOf(c);
