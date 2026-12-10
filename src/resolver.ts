@@ -35,6 +35,7 @@ import {
   isConcertExtraOrSamplePath,
   isRejectedConcertVideoRelease,
   isRejectedReleaseForRequest,
+  isVariousArtists,
   joinedArtistSpelling,
   normalizeText,
   parseTrackFilename,
@@ -487,7 +488,10 @@ export function preScoreAlbumCandidate(
   const relTitle = String(candidate.title || "").trim();
   if (!relTitle) return { accepted: false, score: 0, reasons: ["empty candidate title"] };
 
-  const rej = isRejectedReleaseForRequest(relTitle, album.title, album.releaseType);
+  const variousArtists = isVariousArtists(album.artistName);
+  // A "Various Artists" album is a compilation whatever Deezer calls it: "VA-" and
+  // "Various Artists" in a release name are what it should look like, not a reason to reject.
+  const rej = isRejectedReleaseForRequest(relTitle, album.title, variousArtists ? "compilation" : album.releaseType);
   if (rej.rejected) {
     return { accepted: false, score: 0, reasons: [rej.reason || "rejected release type"] };
   }
@@ -511,7 +515,7 @@ export function preScoreAlbumCandidate(
   for (const tok of artistTokens) {
     if (relWords.has(tok) || normRel.includes(tok)) artistHits++;
   }
-  const artistRatio = artistTokens.length > 0 ? artistHits / artistTokens.length : 1;
+  const artistRatio = variousArtists ? 1 : artistTokens.length > 0 ? artistHits / artistTokens.length : 1;
 
   // Album title match check
   const albumTokens = normAlbum.split(/\s+/).filter((t) => t.length >= 2 && t !== "the" && t !== "and");
@@ -524,7 +528,8 @@ export function preScoreAlbumCandidate(
   if (artistRatio < 0.6) {
     return { accepted: false, score: 0.1, reasons: ["artist name mismatch"] };
   }
-  if (albumRatio < 0.65) {
+  // With no artist to confirm the match, a Various Artists album needs a closer title.
+  if (albumRatio < (variousArtists ? 0.8 : 0.65)) {
     return { accepted: false, score: 0.2, reasons: ["album title mismatch"] };
   }
 
@@ -2066,25 +2071,47 @@ export class AlbumResolver {
     deferredInFlight: boolean;
     incomplete?: boolean;
   } {
-    const originalArtist = album.artistName.trim();
+    // Soundtracks and compilations filed under "Various Artists" are released under their title
+    // alone (or "VA"), so they are searched by title.
+    const variousArtists = isVariousArtists(album.artistName);
+    const originalArtist = variousArtists ? "" : album.artistName.trim();
     let originalTitle = album.title.trim();
     let previousTitle: string;
     do {
       previousTitle = originalTitle;
       originalTitle = stripJunkTitleTail(stripEditionSuffix(originalTitle));
     } while (originalTitle !== previousTitle);
-    const cleanArtist = indexerQueryText(originalArtist) || originalArtist;
+    const cleanArtist = variousArtists ? "" : indexerQueryText(originalArtist) || originalArtist;
     const cleanAlbum = indexerQueryText(coreReleaseTitle(album.title)) || originalTitle;
-    const primary = `${cleanArtist} ${cleanAlbum}`;
-    const original = `${originalArtist} ${originalTitle}`;
-    const queries: Array<{ text: string; broader?: string }> = [{ text: primary }];
+    const withArtist = (artist: string, title: string) => (artist ? `${artist} ${title}` : title);
+    const primary = withArtist(cleanArtist, cleanAlbum);
+    const original = withArtist(originalArtist, originalTitle);
+    // "Title: Subtitle", "Title - Subtitle", "Title (Something)": release names often keep only the title.
+    const shortRaw = coreReleaseTitle(album.title).split(/\s+[-–—:]\s+|:\s*|\s*[\(\[]/)[0].trim();
+    const shortAlbum = indexerQueryText(shortRaw) || shortRaw;
+    const hasShort = normalizeText(shortAlbum).length >= 3 && normalizeText(shortAlbum) !== normalizeText(cleanAlbum);
+    // A subtitle made of symbols leaves single letters once cleaned
+    // which indexers match unpredictably and posts spell differently.
+    // The plain title finds every spelling, so it goes first for such a title.
+    const singles = (t: string) => t.split(/\s+/).filter((w) => w.length === 1).length;
+    const plainFirst = hasShort && singles(cleanAlbum) >= 2 && singles(shortAlbum) < singles(cleanAlbum);
+
+    const queries: Array<{ text: string; broader?: string }> = [];
+    const add = (text: string, broader?: string) => {
+      const t = text.replace(/\s+/g, " ").trim();
+      if (t && !queries.some((q) => q.text === t)) queries.push(broader ? { text: t, broader } : { text: t });
+    };
+    if (plainFirst) add(withArtist(cleanArtist, shortAlbum));
+    add(primary);
     // Some releases use a joined spelling such as ACDC. Other indexers need the catalogue's spelling.
-    const joinedArtist = joinedArtistSpelling(originalArtist);
-    if (joinedArtist) queries.push({ text: `${joinedArtist} ${cleanAlbum}` });
-    if (original !== primary) queries.push({ text: original });
+    const joinedArtist = variousArtists ? "" : joinedArtistSpelling(originalArtist);
+    if (joinedArtist) add(`${joinedArtist} ${cleanAlbum}`);
+    if (original !== primary) add(original);
+    // Without the subtitle, which many release names leave out.
+    if (hasShort) add(withArtist(cleanArtist, shortAlbum));
     if (album.year > 0) {
-      queries.push({ text: `${primary} ${album.year}`, broader: primary });
-      if (original !== primary) queries.push({ text: `${original} ${album.year}`, broader: original });
+      add(`${primary} ${album.year}`, primary);
+      if (original !== primary) add(`${original} ${album.year}`, original);
     }
 
     const interactive = budgetMs <= RESOLVE_STEP_BUDGET_MS;
