@@ -75,3 +75,18 @@ test("the background sync leaves Deezer requests free for searches", () => {
   // ...and a search made at the same moment still reaches Deezer.
   assert.equal(viewer.searchArtists("aurora fields", 1, 1500)[0]?.name, "Aurora Fields");
 });
+
+test("later search requests fit the remaining budget after slow primary lookups", () => {
+  const { env } = slowDeezer(1450);
+  const fetch = env.http.fetch;
+  const start = env.now();
+  const overBudget: string[] = [];
+  env.http.fetch = (req) => {
+    if ((req.timeoutMs ?? Infinity) > start + 4000 - env.now()) overBudget.push(req.url);
+    return fetch(req);
+  };
+  const cache = new KVCache(env);
+  const catalog = new MusicCatalog(env, cache, new DeezerClient(env, cache), new MusicBrainzClient(env, cache), readSettings(env));
+  assert.ok(catalog.search("aurora fields").items.some((it) => it.title === "Aurora Fields"));
+  assert.deepEqual(overBudget, []);
+});

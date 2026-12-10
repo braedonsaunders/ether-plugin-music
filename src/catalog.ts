@@ -634,6 +634,7 @@ export class MusicCatalog {
       allowMusicBrainz?: boolean;
       requireTrackDetails?: boolean;
       timeoutMs?: number;
+      deadlineMs?: number;
     } = {}
   ): CanonicalAlbum | null {
     const albumId = albumExternalId(deezerAlbumId);
@@ -652,7 +653,9 @@ export class MusicCatalog {
     }
 
     const startMs = this.env.now();
-    const albumTimeout = extra.timeoutMs && extra.timeoutMs > 0 ? extra.timeoutMs : 4000;
+    const requestTimeout = extra.timeoutMs && extra.timeoutMs > 0 ? extra.timeoutMs : 4000;
+    const albumTimeout = Math.min(requestTimeout, (extra.deadlineMs ?? Infinity) - startMs);
+    if (albumTimeout <= 0) return null;
     const detail = this.dz.getAlbum(deezerAlbumId, albumTimeout);
     if (!detail || !detail.title || !detail.artist?.id) return null;
 
@@ -665,12 +668,13 @@ export class MusicCatalog {
       (detail.nb_tracks || 0) > 25 ||
       ((detail.nb_tracks || 0) > embedded.length);
     const elapsed = this.env.now() - startMs;
-    const trackTimeout = extra.timeoutMs && extra.timeoutMs > 0
-      ? Math.max(350, extra.timeoutMs - elapsed)
-      : 4000;
-    const detailedTracks = needTrackEndpoint ? this.dz.getAlbumTracks(deezerAlbumId, 100, trackTimeout) : [];
+    const trackTimeout = Math.min(
+      extra.timeoutMs && extra.timeoutMs > 0 ? Math.max(350, extra.timeoutMs - elapsed) : 4000,
+      (extra.deadlineMs ?? Infinity) - this.env.now()
+    );
+    const detailedTracks = needTrackEndpoint && trackTimeout > 0 ? this.dz.getAlbumTracks(deezerAlbumId, 100, trackTimeout) : [];
     const rawTracks: DeezerTrack[] = detailedTracks.length > 0 ? detailedTracks : embedded;
-    if (rawTracks.length === 0) return null;
+    if (rawTracks.length === 0 || (extra.deadlineMs !== undefined && rawTracks.length < (detail.nb_tracks || 0))) return null;
 
     const artistId = artistExternalId(detail.artist.id);
     const artistName = detail.artist.name || "Unknown Artist";
@@ -1464,8 +1468,8 @@ export class MusicCatalog {
 
     const startMs = this.env.now();
     const elapsed = () => this.env.now() - startMs;
-    /** Time left until `until` ms into the search, kept between min and max. */
-    const remaining = (until: number, min: number, max: number) => Math.max(min, Math.min(max, until - elapsed()));
+    const deadlineMs = startMs + SEARCH_TOTAL_MS;
+    const remaining = (until: number, max: number) => Math.min(max, until - elapsed());
     const wantsNovelty = /\b(?:tribute|karaoke|lullab(?:y|ies)|remix(?:es)?|tabata|8-?bit|salute|cover)\b/i.test(q);
     const out: KindItem[] = [];
     const emittedIds = new Set<string>();
@@ -1487,7 +1491,7 @@ export class MusicCatalog {
       const existingIdx = artistIdxById.get(extId);
       let data = ar;
       if (hydrateIfSparse && !(data.nb_fan && data.nb_fan > 0) && elapsed() < SEARCH_HYDRATE_UNTIL_MS) {
-        const full = this.dz.getArtist(ar.id);
+        const full = this.dz.getArtist(ar.id, remaining(SEARCH_TOTAL_MS, SEARCH_REQUEST_TIMEOUT_MS));
         // Only an answer about the artist asked for may fill in its details.
         if (full && (!full.id || full.id === ar.id)) {
           data = {
@@ -1553,10 +1557,9 @@ export class MusicCatalog {
       .sort((a, b) => (b.nb_fan || 0) - (a.nb_fan || 0))
       .slice(0, 4);
 
-    const rawAlbums = this.dz.searchAlbums(q, 8, remaining(SEARCH_LOOKUP_UNTIL_MS, 600, SEARCH_REQUEST_TIMEOUT_MS));
-    if (rawArtists.length === 0 && rawAlbums.length === 0) {
-      this.env.log("info", `search: no Deezer answer for "${q.slice(0, 60)}" after ${elapsed()} ms (nothing found, a timeout, or the rate limit)`);
-    }
+    const rawAlbums = elapsed() < SEARCH_LOOKUP_UNTIL_MS
+      ? this.dz.searchAlbums(q, 8, remaining(SEARCH_LOOKUP_UNTIL_MS, SEARCH_REQUEST_TIMEOUT_MS))
+      : [];
     // Prioritize canonical full albums over EPs/singles and drop derivative/tribute spam.
     const filteredAlbums = rawAlbums.filter((al) => {
       if (!al?.id || !al.artist?.id) return false;
@@ -1580,7 +1583,7 @@ export class MusicCatalog {
 
     // 2. If album search had fewer than 2 hits, pull top studio albums for the #1 matched artist
     if (artists[0] && albumsToHydrate.length < 2 && elapsed() < SEARCH_HYDRATE_UNTIL_MS) {
-      const topArtistAlbums = this.dz.getArtistAlbums(artists[0].id, 8);
+      const topArtistAlbums = this.dz.getArtistAlbums(artists[0].id, 8, remaining(SEARCH_TOTAL_MS, SEARCH_REQUEST_TIMEOUT_MS));
       for (const al of topArtistAlbums) {
         if (
           al.id &&
@@ -1603,7 +1606,8 @@ export class MusicCatalog {
       if (elapsed() > SEARCH_HYDRATE_UNTIL_MS) break;
       const canonical = this.loadCanonicalAlbum(albumsToHydrate[i], {
         allowMusicBrainz: false,
-        timeoutMs: remaining(SEARCH_TOTAL_MS, 500, SEARCH_REQUEST_TIMEOUT_MS),
+        timeoutMs: remaining(SEARCH_TOTAL_MS, SEARCH_REQUEST_TIMEOUT_MS),
+        deadlineMs,
       });
       if (!canonical) continue;
       hydratedAlbums.push(canonical);
@@ -1673,7 +1677,7 @@ export class MusicCatalog {
 
     // 4. Direct track search results (when searching by song title and budget remains)
     if (elapsed() < SEARCH_LOOKUP_UNTIL_MS + 600) {
-      const tracks = this.dz.searchTracks(q, 6, remaining(SEARCH_TOTAL_MS, 500, 1200));
+      const tracks = this.dz.searchTracks(q, 6, remaining(SEARCH_TOTAL_MS, 1200));
       for (const tr of tracks) {
         if (!tr.id || !tr.album?.id || !tr.artist?.id) continue;
         if (!wantsNovelty && isTributeOrNoveltyRelease(tr.artist.name || "", tr.album.title || tr.title)) continue;
@@ -1687,7 +1691,7 @@ export class MusicCatalog {
         // pollute the library with 0-track / idx=0 cover singles.
         let canonical = this.cache.get<CanonicalAlbum>(`album_v2:${extAlbId}`);
         if (!canonical && elapsed() < SEARCH_TOTAL_MS - 400) {
-          canonical = this.loadCanonicalAlbum(tr.album.id, { allowMusicBrainz: false, timeoutMs: remaining(SEARCH_TOTAL_MS, 400, 900) });
+          canonical = this.loadCanonicalAlbum(tr.album.id, { allowMusicBrainz: false, timeoutMs: remaining(SEARCH_TOTAL_MS, 900), deadlineMs });
         }
         if (canonical) {
           ensureArtist({ id: canonical.deezerArtistId, name: canonical.artistName });
