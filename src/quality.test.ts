@@ -25,3 +25,8 @@ test("320kbps in a release name is read as 320", () => {
   assert.equal(q.label, "MP3 320");
   assert.equal(classifyReleaseQuality("Pink Floyd - Meddle (1971) [MP3 320k]").tier, "lossy_high");
 });
+
+test("a 24B sample-rate tag identifies verified FLAC as hi-res", () => {
+  const files = [{ path: "01 Echoes.flac", size: 40_000_000, index: 1 }];
+  assert.equal(classifyReleaseQuality("Pink Floyd - Meddle [24B-96kHz]", files).tier, "flac24");
+});

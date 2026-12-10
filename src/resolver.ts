@@ -354,7 +354,7 @@ export function classifyReleaseQuality(
   const hasLosslessFile = audioExts.some((a) => a.lossless);
   const firstFile = audioExts[0];
 
-  const is24Bit = /\b(?:24\s*-?\s*bit|24bit|24[-_/ ]?(?:44|48|88|96|176|192)|hi-?res)\b/i.test(t);
+  const is24Bit = /\b(?:24\s*-?\s*bit|24bit|24b\s*[-_/ ]\s*(?:44(?:\.1)?|48|88(?:\.2)?|96|176(?:\.4)?|192)\s*k?hz|24[-_/ ]?(?:44|48|88|96|176|192)|hi-?res)\b/i.test(t);
   const isFlacTitle = /\bflac\b/i.test(t);
   const isVinyl = /\b(?:vinyl|lp\s*rip|pbthal)\b/i.test(t);
   const isWebOrCd = /\b(?:web|cd|qobuz|tidal|bandcamp|cdrip|eac)\b/i.test(t);
