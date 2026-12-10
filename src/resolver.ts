@@ -270,6 +270,8 @@ interface ResolveStage {
   preRanked: Array<{ cand: SourceCandidate; score: number }>;
   nextIdx: number;
   verified: VerifiedAlbumRelease[];
+  /** One source-plugin copy was probed behind verified ordinary releases (it verified or not): no second one. */
+  pluginProbed?: boolean;
   archiveFallbacks: VerifiedAlbumRelease[];
   debridFallbacks: VerifiedAlbumRelease[];
   excludedSig: string;
@@ -1843,7 +1845,12 @@ export class AlbumResolver {
       }
 
       const { cand, score: preScore } = stage.preRanked[stage.nextIdx];
-      if (isPluginCandidate(cand) && stage.verified.some((release) => release.sourceKind !== "plugin")) break;
+      // Ordinary releases rank first; one source-plugin copy is still probed behind them, so the host has a fallback
+      // when the ordinary copy fails at play time.
+      if (isPluginCandidate(cand) && stage.verified.some((release) => release.sourceKind !== "plugin")) {
+        if (stage.pluginProbed) break;
+        stage.pluginProbed = true;
+      }
       // Usenet release_files fetches an NZB over HTTP (1-3s), and unconfirmed Debrid probes
       // (Real-Debrid / AllDebrid / Debrid-Link) may invoke acquireOn (~0.5-1.5s); yield
       // cleanly if we already consumed part of the 5s route budget.
@@ -1882,14 +1889,27 @@ export class AlbumResolver {
             classifyReleaseQuality(x.cand.title || "", undefined, this.settings.qualityPreference).lossless
           );
       if (
-        stage.verified.some((v) => this.isSatisfiedAlbumRelease(v, stage.album.tracks.length)) ||
-        (hasFullVerified && !hasRemainingLossless)
+        (stage.verified.some((v) => this.isSatisfiedAlbumRelease(v, stage.album.tracks.length)) ||
+          (hasFullVerified && !hasRemainingLossless)) &&
+        !this.jumpToPluginCopy(stage)
       ) {
         break;
       }
     }
 
     return this.finalizeAlbumResolution(albumId, stage);
+  }
+
+  /**
+   * Ordinary releases are verified and no source-plugin copy was probed yet: moves the stage to the first plugin
+   * candidate (skipping the remaining ordinary ones) so exactly one plugin copy is probed behind them.
+   */
+  private jumpToPluginCopy(stage: ResolveStage): boolean {
+    if (stage.pluginProbed || !stage.verified.some((release) => release.sourceKind !== "plugin")) return false;
+    const idx = stage.preRanked.findIndex((x, i) => i >= stage.nextIdx && isPluginCandidate(x.cand));
+    if (idx < 0) return false;
+    stage.nextIdx = idx;
+    return true;
   }
 
   /**
