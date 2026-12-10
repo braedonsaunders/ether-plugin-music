@@ -3463,3 +3463,78 @@ test("an aborted optional plugin listing cannot discard the verified album", () 
   assert.deepEqual(sources.map((s) => s.release?.candidate?.infoHash), [ordinary.infoHash]);
   assert.equal(pluginListings, 1);
 });
+
+// ---- a search the host refuses (unattended) is never a verdict; /resolve answers 404 pending ----
+
+function refusedHost(state: { attended: boolean; plugin?: boolean; emptyAnswered?: boolean; partialSkip?: boolean }) {
+  const answered = { indexerId: "nzb1", status: "answered", ms: 100 };
+  const slsk: SourceCandidate = {
+    title: "Daft Punk - Discovery (2001) [FLAC]",
+    indexer: "SlskSource",
+    size: 130_000_000,
+    pluginRelease: { plugin: "community.slsksource", id: "peer1" },
+  };
+  const album = sampleDiscoveryAlbum();
+  const onResolve = (q: SourceQuery) => {
+    if (q.kind === "indexer_search") {
+      if (!state.attended && !state.emptyAnswered) {
+        return { candidates: [], indexers: [{ ...answered, status: "skipped", ms: 0 }, { indexerId: "cold", status: "skipped", ms: 0 }] };
+      }
+      if (state.partialSkip) return { candidates: [], indexers: [answered, { indexerId: "torrent1", status: "skipped", ms: 0 }] };
+      return { candidates: state.plugin ? [slsk] : [], indexers: [answered] };
+    }
+    if (q.kind === "release_files") {
+      return { candidates: [{ ...q.candidate, files: album.tracks.map((t, index) => ({ index, path: `0${index + 1} - ${t.title}.flac`, size: 30_000_000 })) }] };
+    }
+    return { candidates: [] };
+  };
+  const host = makeFakeHost({ onResolve });
+  return { album, ...host, resolver: resolverFor(album, onResolve, host) };
+}
+
+test("refused: an unattended search that the host refuses stays pending (404) for any number of calls and stores no verdict", () => {
+  const { album, resolver, kvMap } = refusedHost({ attended: false });
+  const item = trackItemFor(album, 0);
+  for (let i = 0; i < 30; i++) {
+    const r = resolver.resolveHttp({ item });
+    assert.equal(r.status, 404, `call ${i}: ${JSON.stringify(r.body)}`);
+    assert.equal(r.body.pending, true);
+    assert.deepEqual(r.body.sources, []);
+    assert.ok((r.body.retryInMs ?? 0) >= 1000);
+  }
+  assert.deepEqual(Array.from(kvMap.keys()).filter((k) => k.startsWith("search_retry") || k.startsWith("alb_rel")), []);
+});
+
+test("refused: a later call with searches allowed searches afresh and serves a source-plugin copy (200)", () => {
+  const state = { attended: false, plugin: true };
+  const { album, resolver, calls } = refusedHost(state);
+  const item = trackItemFor(album, 0);
+  assert.equal(resolver.resolveHttp({ item }).status, 404);
+  state.attended = true;
+  calls.length = 0;
+  let r = resolver.resolveHttp({ item });
+  for (let i = 0; i < 20 && r.body.sources.length === 0; i++) r = resolver.resolveHttp({ item });
+  assert.equal(r.status, 200);
+  assert.equal(r.body.sources[0]?.release?.candidate?.pluginRelease?.plugin, "community.slsksource");
+  assert.ok(calls.some((c) => c.kind === "indexer_search"), "a real search was sent");
+});
+
+test("refused: a complete empty search still ends with an empty 200 answer", () => {
+  const { album, resolver } = refusedHost({ attended: true });
+  const item = trackItemFor(album, 0);
+  let r = resolver.resolveHttp({ item });
+  for (let i = 0; i < 40 && r.body.pending; i++) r = resolver.resolveHttp({ item });
+  assert.equal(r.status, 200);
+  assert.notEqual(r.body.pending, true);
+  assert.deepEqual(r.body.sources, []);
+});
+
+test("refused: a search where only some indexers are skipped (a Usenet-only search) is an ordinary answer, never pending forever", () => {
+  const { album, resolver } = refusedHost({ attended: true, partialSkip: true });
+  const item = trackItemFor(album, 0);
+  let r = resolver.resolveHttp({ item });
+  for (let i = 0; i < 40 && r.body.pending; i++) r = resolver.resolveHttp({ item });
+  assert.equal(r.status, 200);
+  assert.notEqual(r.body.pending, true);
+  assert.deepEqual(r.body.sources, []);
+});

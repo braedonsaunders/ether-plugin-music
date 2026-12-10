@@ -192,6 +192,8 @@ const MAX_INCONCLUSIVE_SEARCHES = 8;
 const INCONCLUSIVE_WINDOW_MS = 3 * 60 * 1000;
 /** An answer some indexers did not finish is reused only briefly. */
 const INCOMPLETE_MEMO_TTL_MS = 30 * 1000;
+/** A refused answer pends this long before the host asks again. */
+const REFUSED_RETRY_MS = 1000;
 const UNCONFIRMED_NEGATIVE_GRACE_MS = 2 * 60 * 1000;
 
 /** A miss requires an answer from every applicable indexer. A cache-only skip is inconclusive. */
@@ -202,6 +204,22 @@ export function searchIncomplete(res: ReturnType<HostEnv["sources"]["resolve"]> 
     indexers.some((indexer) =>
       indexer.status !== "answered" && !(indexer.status === "error" && indexer.error === "category_unsupported")
     );
+}
+
+/**
+ * Whether the host refused an indexer_search: every indexer it reports came back "skipped" and at
+ * least one of them is not paused by its circuit breaker. Ether does this to a speculative
+ * (background or prefetch) search whose resolve budget is spent. What those indexers would have found
+ * is unknown, so an empty answer is never "nothing exists". A search where only some indexers are
+ * skipped (a Usenet-only search skips torrent indexers) is an ordinary answer.
+ */
+export function searchRefused(res: ReturnType<HostEnv["sources"]["resolve"]> | null | undefined): boolean {
+  const indexers = res?.indexers ?? [];
+  return (
+    indexers.length > 0 &&
+    indexers.every((s) => s.status === "skipped") &&
+    indexers.some((s) => s.reason !== "paused_backoff")
+  );
 }
 
 function compactCandidateForMemo(c: SourceCandidate): SourceCandidate {
@@ -1464,6 +1482,10 @@ export class AlbumResolver {
   private qobuz?: QobuzSource;
   /** Time left on the current /resolve call when Ether said so (X-Ether-Deadline), else undefined. */
   private callBudgetMs: number | undefined;
+  /** The host refused a search of this call and it found nothing (see searchRefused). */
+  private searchRefusedInCall = false;
+  /** The last resolve() call ended refused (read by resolveHttp). */
+  private lastCallRefused = false;
 
   constructor(env: HostEnv, cache: KVCache, catalog: MusicCatalog, settings: PluginSettings, qobuz?: QobuzSource) {
     this.env = env;
@@ -1481,6 +1503,29 @@ export class AlbumResolver {
    * probes are still needed). Never blocks on background WaitBackground gates.
    */
   resolve(req: KindResolveRequest, budgetMs?: number): KindResolveResponse {
+    this.lastCallRefused = false;
+    this.searchRefusedInCall = false;
+    const res = this.resolveCall(req, budgetMs);
+    if (!this.searchRefusedInCall || res.sources.length > 0) return res;
+    // The host refused a search of this call (an unattended one) and nothing else answered:
+    // whatever this call concluded is no verdict. Nothing was remembered; say "not yet".
+    this.lastCallRefused = true;
+    this.env.log("debug", `resolve: ${String(req.item?.id || "")} a search was refused by the host (unattended); answering preparing, nothing remembered`);
+    return { pending: true, retryInMs: Math.max(res.pending ? res.retryInMs ?? 0 : 0, REFUSED_RETRY_MS), sources: [] };
+  }
+
+  /**
+   * The HTTP answer of /resolve. Ether polls a 200 "pending" answer for its whole call budget, but
+   * returns a status >= 400 at once and turns a 404 with pending:true into "preparing". A call whose
+   * search the host refused therefore answers 404 with the pending body; everything else is 200.
+   */
+  resolveHttp(req: KindResolveRequest, budgetMs?: number): { status: number; body: KindResolveResponse } {
+    const body = this.resolve(req, budgetMs);
+    if (this.lastCallRefused && body.pending) return { status: 404, body };
+    return { status: 200, body };
+  }
+
+  private resolveCall(req: KindResolveRequest, budgetMs?: number): KindResolveResponse {
     this.callBudgetMs = budgetMs;
     const item = req.item;
     if (!item || !item.id) return { sources: [] };
@@ -1834,6 +1879,7 @@ export class AlbumResolver {
       });
       const list = Array.isArray(res?.candidates) ? res.candidates : [];
       const incomplete = searchIncomplete(res);
+      if (list.length === 0 && searchRefused(res)) this.searchRefusedInCall = true;
       if (res?.indexers?.some((s) => s.status === "skipped") || ((!interactive || incomplete) && list.length === 0)) {
         // A completed host call with skipped or missing answers must not hold up the next Play.
         this.cache.delete(memoKey);
@@ -2047,6 +2093,8 @@ export class AlbumResolver {
    * without remembering a negative, so the next play searches afresh.
    */
   private inconclusive(entityId: string): { done: boolean; verifiedCount: number; retryInMs?: number; inconclusive?: boolean } {
+    // A refused search is not a try: the host will not let this call decide, however often it asks.
+    if (this.searchRefusedInCall) return { done: false, verifiedCount: 0, retryInMs: REFUSED_RETRY_MS };
     const key = `search_retry_v2:${entityId}`;
     const tries = (this.cache.get<number>(key) || 0) + 1;
     this.cache.set(key, tries, INCONCLUSIVE_WINDOW_MS);
