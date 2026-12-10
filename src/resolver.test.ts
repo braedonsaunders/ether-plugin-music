@@ -3036,6 +3036,8 @@ test("archive fallback: a peek of volume 1 with 2 audio members does not refuse 
   let res = resolver.resolve({ item: trackItemFor(album, 8) });
   for (let i = 0; i < 6 && res.pending; i++) res = resolver.resolve({ item: trackItemFor(album, 8) });
   assert.equal(res.sources.length, 1, "the fallback still offers the album");
+});
+
 function resolveUntilAnswered(resolver: AlbumResolver, item: KindItem) {
   let res = resolver.resolve({ item });
   for (let i = 0; i < 20 && res.pending; i++) res = resolver.resolve({ item });
@@ -3087,25 +3089,27 @@ test("a source plugin's release that does not hold the track is not served", () 
   assert.equal(res.sources.length, 0, "nothing is offered from a release without the track");
 });
 
-test("a verified Usenet release is offered before a source plugin's, which is not even listed", () => {
-  const album = sampleDiscoveryAlbum();
-  const files = album.tracks.map((t, i) => ({ index: i, path: `${String(i + 1).padStart(2, "0")} - ${t.title}.flac`, size: 30_000_000 }));
-  const usenet: SourceCandidate = { title: "Daft Punk - Discovery (2001) [FLAC]", nzbUrl: "https://althub.test/api?t=get&id=1", indexer: "altHUB", size: 130_000_000 };
-  const asked: string[] = [];
-  const resolver = resolverFor(album, (q) => {
-    if (q.kind === "indexer_search") return { candidates: [pluginAlbum, usenet] };
-    if (q.kind === "release_files") {
-      asked.push(q.candidate?.pluginRelease ? "plugin" : "usenet");
-      return { candidates: [{ ...q.candidate!, files }] };
-    }
-    if (q.kind === "usenet_check") return { candidates: [{ nzbUrl: q.nzbUrl, usenetCheck: { available: true, checked: 4, missing: 0 } }] };
-    return { candidates: [] };
+for (const format of ["flac", "mp3"]) {
+  test(`verified Usenet ${format} remains ahead of a source plugin release`, () => {
+    const album = sampleDiscoveryAlbum();
+    const files = album.tracks.map((t, i) => ({ index: i, path: `${String(i + 1).padStart(2, "0")} - ${t.title}.${format}`, size: 30_000_000 }));
+    const usenet: SourceCandidate = { title: `Daft Punk - Discovery (2001) [${format === "flac" ? "FLAC" : "MP3 320"}]`, nzbUrl: "https://althub.test/api?t=get&id=1", indexer: "altHUB", size: 130_000_000 };
+    const asked: string[] = [];
+    const resolver = resolverFor(album, (q) => {
+      if (q.kind === "indexer_search") return { candidates: [pluginAlbum, usenet] };
+      if (q.kind === "release_files") {
+        asked.push(q.candidate?.pluginRelease ? "plugin" : "usenet");
+        return { candidates: [{ ...q.candidate!, files }] };
+      }
+      if (q.kind === "usenet_check") return { candidates: [{ nzbUrl: q.nzbUrl, usenetCheck: { available: true, checked: 4, missing: 0 } }] };
+      return { candidates: [] };
+    });
+    const res = resolveUntilAnswered(resolver, trackItemFor(album, 0));
+    assert.equal(res.sources.length, 1);
+    assert.ok(res.sources[0].release?.candidate?.nzbUrl, "the Usenet release is the one offered");
+    assert.deepEqual(asked, ["usenet"]);
   });
-  const res = resolveUntilAnswered(resolver, trackItemFor(album, 0));
-  assert.equal(res.sources.length, 1);
-  assert.ok(res.sources[0].release?.candidate?.nzbUrl, "the Usenet release is the one offered");
-  assert.deepEqual(asked, ["usenet"]);
-});
+}
 
 test("a source plugin's release is still listed when 8 other candidates do not verify, and they keep the usual cap", () => {
   const album = sampleDiscoveryAlbum();
@@ -3153,4 +3157,25 @@ test("capFileListProbes keeps the usual 8 other candidates and gives plugin rele
   assert.deepEqual(capped.filter((x) => !x.cand.pluginRelease).map((x) => x.cand.title), ordered.slice(0, 8).map((x) => x.cand.title), "same 8 as before");
   assert.equal(capped.filter((x) => x.cand.pluginRelease).length, 4);
   assert.deepEqual(capFileListProbes(ordered.slice(0, 20)), ordered.slice(0, 8));
+});
+
+
+test("a source plugin with no files does not suppress the year-qualified Usenet query", () => {
+  const album = sampleDiscoveryAlbum();
+  const usenet = { title: "Daft Punk - Discovery (2001) [FLAC]", nzbUrl: "https://example.test/1" };
+  const files = album.tracks.map((track, index) => ({
+    index, path: `${index + 1} - ${track.title}.flac`, size: 30_000_000,
+  }));
+  const queries: string[] = [];
+  const resolver = resolverFor(album, (q) => {
+    if (q.kind === "indexer_search") {
+      queries.push(q.query || "");
+      return { candidates: q.query?.endsWith("2001") ? [usenet] : [pluginAlbum] };
+    }
+    if (q.kind === "release_files") return { candidates: [{ ...q.candidate!, files: q.candidate?.pluginRelease ? [] : files }] };
+    return { candidates: [] };
+  });
+  const result = resolveUntilAnswered(resolver, trackItemFor(album, 0));
+  assert.deepEqual(queries, ["Daft Punk Discovery", "Daft Punk Discovery 2001"]);
+  assert.equal(result.sources[0]?.release?.candidate?.nzbUrl, usenet.nzbUrl);
 });

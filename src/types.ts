@@ -364,7 +364,7 @@ export interface CachedAlbumResolution {
 
 export interface VerifiedConcertRelease {
   releaseId: string;
-  sourceKind: "usenet" | "debrid" | "plugin";
+  sourceKind: "usenet" | "debrid";
   qualityTier: "uhd" | "1080p" | "720p" | "sd";
   codec: string;
   mime: string;

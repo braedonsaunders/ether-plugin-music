@@ -1545,7 +1545,7 @@ export class AlbumResolver {
       if (!album) continue;
       if (memo.candidates.some((cand) => {
         if (excluded.has(candidateRefOf(cand))) return false;
-        const unconfirmedTorrent = !cand.cached && !isUsenetCandidate(cand);
+        const unconfirmedTorrent = !cand.cached && !isUsenetCandidate(cand) && !isPluginCandidate(cand);
         if (unconfirmedTorrent && !cand.infoHash && !cand.magnet) return false;
         const pre = preScoreAlbumCandidate(cand, album, this.settings.qualityPreference, {
           allowUnconfirmedTorrent: unconfirmedTorrent,
@@ -1829,6 +1829,7 @@ export class AlbumResolver {
       }
 
       const { cand, score: preScore } = stage.preRanked[stage.nextIdx];
+      if (isPluginCandidate(cand) && stage.verified.some((release) => release.sourceKind !== "plugin")) break;
       // Usenet release_files fetches an NZB over HTTP (1-3s), and unconfirmed Debrid probes
       // (Real-Debrid / AllDebrid / Debrid-Link) may invoke acquireOn (~0.5-1.5s); yield
       // cleanly if we already consumed part of the 5s route budget.
@@ -2022,7 +2023,9 @@ export class AlbumResolver {
     let incomplete = false;
 
     const isWellMatched = (cand: SourceCandidate): boolean => {
-      if (!isUsenetCandidate(cand) && !isPluginCandidate(cand) && !cand.cached && !cand.infoHash && !cand.magnet) return false;
+      // A source plugin's title alone cannot stop the ordinary search variants.
+      if (isPluginCandidate(cand)) return false;
+      if (!isUsenetCandidate(cand) && !cand.cached && !cand.infoHash && !cand.magnet) return false;
       const pre = preScoreAlbumCandidate(cand, album, this.settings.qualityPreference, {
         allowUnconfirmedTorrent: true,
       });
@@ -2049,6 +2052,9 @@ export class AlbumResolver {
       const elapsed = this.env.now() - startMs;
       if (qi > 0 && interactive) {
         if (elapsed >= 1400) {
+          if (rawCandidates.length > 0 && rawCandidates.every(isPluginCandidate)) {
+            return { ordered: [], rawCount: totalRawFromIndexer, deferredInFlight: true, incomplete: true };
+          }
           incomplete = true;
           break;
         }
@@ -2065,8 +2071,8 @@ export class AlbumResolver {
         prioritizeForMemo
       );
       if (res.deferredInFlight) {
-        if (rawCandidates.length === 0) {
-          return { ordered: [], rawCount: 0, deferredInFlight: true };
+        if (rawCandidates.every(isPluginCandidate)) {
+          return { ordered: [], rawCount: totalRawFromIndexer, deferredInFlight: true };
         }
         incomplete = true;
         break;
@@ -2307,11 +2313,12 @@ export class AlbumResolver {
       cand.title || "", normalizeText(album.artistName), normalizeText(coreReleaseTitle(album.title)), album.year
     );
     const isUsenet = isUsenetCandidate(cand);
-    if (!isUsenet && !isCached) return false;
+    const isPlugin = isPluginCandidate(cand);
+    if (!isUsenet && !isPlugin && !isCached) return false;
     if (files.length === 0) {
       // Cached Debrid torrent whose provider did not return a file list: keep a structured
       // release.track fallback so Ether's debrid.ChooseFile can select the track at acquire time.
-      if (!needsAlbumFiles && !isUsenet && isCached && preScore >= 55) {
+      if (!needsAlbumFiles && !isUsenet && !isPlugin && isCached && preScore >= 55) {
         const qual = classifyReleaseQuality(cand.title || "", undefined, this.settings.qualityPreference);
         if (qual.points >= 0) {
           const trackMap: Record<string, TrackFileMapping> = {};
@@ -2370,7 +2377,6 @@ export class AlbumResolver {
           healthBonus = 8;
         }
       }
-      const isPlugin = isPluginCandidate(cand);
       const srcTag = isUsenet ? (match.isArchive ? "Usenet Archive" : "Usenet") : isPlugin ? (cand.indexer || "Source plugin") : "Debrid";
       const coverageBonus = match.partial ? 0 : 35;
       const archivePenalty = match.isArchive ? -3 : 0;
