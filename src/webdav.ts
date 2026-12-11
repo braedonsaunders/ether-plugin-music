@@ -1,3 +1,4 @@
+import { SCENE_NAME, WebDAVIndex, type MusicSection } from "./webdav-index.ts";
 import { KVCache } from "./kv.ts";
 import { md5 } from "./md5.ts";
 import { normalizeText } from "./normalize.ts";
@@ -12,7 +13,6 @@ import type {
 const SOURCE_ID = "scene-ftp";
 const SHARE_ADDRESS = "https://scene-ftp.com/webdav/";
 const SEARCH_FEED = "https://scene-ftp.com/api/rss/uploads";
-const SCENE_NAME = /[-_]\d{4}[-_][\w.]+(?:-FTP)?$/iu;
 const FOLDER_TTL_MS = 60 * 60 * 1000;
 const SEARCH_TTL_MS = 10 * 60 * 1000;
 const SEARCH_LIMIT = 24;
@@ -117,12 +117,15 @@ function basicAuth(user: string, password: string): string {
 
 export class WebDAVSource {
   static readonly id = SOURCE_ID;
+  static readonly duplicateId = SOURCE_ID + "-ftp";
+  static readonly indexJob = "/ether/job/scene-ftp-index";
   private readonly share;
   private readonly feed;
   private readonly username;
   private readonly connections;
   private readonly scope;
   private readonly enabled;
+  private readonly index;
   private deadline = 0;
   private authorization = "";
 
@@ -142,6 +145,7 @@ export class WebDAVSource {
         : 2;
     this.scope =
       "dav_v1:" + md5(JSON.stringify([this.share, this.feed, this.username]));
+    this.index = new WebDAVIndex(env, this.scope);
   }
 
   start(budgetMs?: number): boolean {
@@ -167,6 +171,53 @@ export class WebDAVSource {
     } catch {
       return false;
     }
+  }
+
+  indexDue(): boolean {
+    return this.index.due();
+  }
+
+  buildIndex(): void {
+    if (!this.start() || !this.share) return;
+    const share = this.share;
+    this.index.build(
+      share.origin + share.path,
+      this.authorization,
+      (href, section) => {
+        const link = decodeXML(href);
+        const parsed = address(link);
+        const path = parsed
+          ? parsed.origin === share.origin && !parsed.query
+            ? parsed.path
+            : null
+          : safePath(link);
+        const prefix = share.path + "media/MUSIC/" + section + "/";
+        if (!path?.startsWith(prefix)) return null;
+        const basename = path.slice(prefix.length).replace(/\/$/, "");
+        return basename && !basename.includes("/")
+          ? decodeURIComponent(basename)
+          : null;
+      },
+    );
+  }
+
+  indexedFolders(album: CanonicalAlbum): Folder[] {
+    return this.index
+      .lookup(album)
+      .map(({ section, title }) => this.musicFolder(section, title));
+  }
+
+  private musicFolder(section: MusicSection, title: string): Folder {
+    return {
+      title,
+      path:
+        this.share!.path +
+        "media/MUSIC/" +
+        section +
+        "/" +
+        encodeURIComponent(title) +
+        "/",
+    };
   }
 
   noteRefusedPlayback(): void {
@@ -287,14 +338,8 @@ export class WebDAVSource {
       const section = /(?:^|[- ])FLAC(?:[- ]|$)/i.test(name)
         ? "LOSSLESS"
         : "MP3";
-      const path =
-        this.share.path +
-        "media/MUSIC/" +
-        section +
-        "/" +
-        encodeURIComponent(name) +
-        "/";
-      folders.set(path, { path, title: name });
+      const folder = this.musicFolder(section, name);
+      folders.set(folder.path, folder);
     }
     return [...folders.values()];
   }
@@ -354,9 +399,13 @@ export class WebDAVSource {
     return files;
   }
 
-  source(file: AudioFile, durationSec: number): PlayableSource {
+  source(
+    file: AudioFile,
+    durationSec: number,
+    duplicate: boolean,
+  ): PlayableSource {
     return {
-      id: SOURCE_ID,
+      id: duplicate ? WebDAVSource.duplicateId : SOURCE_ID,
       pattern: "range",
       mime: /\.flac$/i.test(file.path) ? "audio/flac" : "audio/mpeg",
       url: file.url,

@@ -17,7 +17,8 @@
       "entry": "src/index.ts",
       "limits": {
         "poolSize": 4,
-        "memoryBytes": 134217728
+        "memoryBytes": 134217728,
+        "fetchBytes": 536870912
       }
     },
     "capabilities": [

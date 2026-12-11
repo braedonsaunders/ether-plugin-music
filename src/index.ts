@@ -223,6 +223,11 @@ export function createHandler(env?: HostEnv, subsonicHost?: () => import("./subs
         return { status: 200, body: resolver.resolve(resolveReq, deadlineBudgetMs(req.headers, host.now())) };
       }
 
+      if (path === WebDAVSource.indexJob) {
+        webdav.buildIndex();
+        return { status: 200, body: { ok: true } };
+      }
+
       // 7. Async album resolution job (deduplicated by Ether resolver pool)
       if (path === "/ether/job/resolve-album") {
         const resolveReq = body as KindResolveRequest;

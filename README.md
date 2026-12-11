@@ -8,7 +8,7 @@ Install it from **Plugins › Marketplace** in Ether.
 
 In **Integrations › Scene-FTP**, enter your **Username** and **Password**. **Connections** defaults to 2, the free account limit.
 
-Music looks up releases when you play a track. It can use release names from your audio indexers when the Scene-FTP search feed is unavailable. If it can't find or open a matching file, playback uses your other sources.
+Music builds a list of Scene-FTP releases the first time you look for a track. It refreshes the list at most once a day, when a track is requested. While the list is building, Music can still use release names from your audio indexers. If it can't find or open a matching file, playback uses your other sources.
 
 ## Qobuz
 

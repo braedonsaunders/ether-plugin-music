@@ -251,6 +251,13 @@ export interface HostEnv {
   };
   http: {
     fetch: (req: HttpFetchRequest) => HttpFetchResponse;
+    fetchToCache?: (
+      req: HttpFetchRequest & { libraryKey: string; name: string },
+    ) => { blob: string; size: number; status: number };
+  };
+  cache?: {
+    read: (ref: string, range: { offset: number; length: number }) => { bodyBase64: string; size: number };
+    delete: (ref: string) => void;
   };
   secret?: {
     get: (key: string) => string;

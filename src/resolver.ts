@@ -1503,12 +1503,19 @@ export class AlbumResolver {
       (Array.isArray(req.client?.exclude) ? req.client!.exclude : []).map((s) => String(s))
     );
     const skipWebDAV = excluded.delete(WebDAVSource.id);
-    if (skipWebDAV && hostRefusedIds(req).has(WebDAVSource.id)) {
-      this.webdav?.noteRefusedPlayback();
-    }
-    if (!skipWebDAV && item.level === "track" && (!req.source || req.source === WebDAVSource.id)) {
-      const source = this.resolveWebDAV(item, budgetMs);
-      if (source) return { sources: [source], ttlSec: 60 };
+    const skipDuplicate = excluded.delete(WebDAVSource.duplicateId);
+    const refusals = hostRefusedIds(req);
+    if (skipWebDAV && refusals.has(WebDAVSource.id)) this.webdav?.noteRefusedPlayback();
+    if (skipDuplicate && refusals.has(WebDAVSource.duplicateId)) this.webdav?.noteRefusedPlayback();
+
+    const normal = !skipWebDAV && (!req.source || req.source === WebDAVSource.id);
+    const duplicate = !skipDuplicate && (!req.source || req.source === WebDAVSource.duplicateId);
+    if ((normal || duplicate) && item.level === "track" && this.webdav?.start(budgetMs)) {
+      if (this.webdav.indexDue()) {
+        return { sources: [], pending: true, retryInMs: 350, job: WebDAVSource.indexJob };
+      }
+      const sources = this.resolveWebDAV(item, this.webdav, normal, duplicate);
+      if (sources.length) return { sources, ttlSec: 60 };
     }
     const skipQobuz = excluded.delete("qobuz");
     if (!skipQobuz && item.level === "track" && (!req.source || req.source === "qobuz")) {
@@ -1564,52 +1571,83 @@ export class AlbumResolver {
     return { sources, ttlSec: 3600 };
   }
 
-  private resolveWebDAV(item: KindItem, budgetMs?: number): PlayableSource | undefined {
-    const webdav = this.webdav;
-    if (!webdav?.start(budgetMs)) return;
+  private resolveWebDAV(
+    item: KindItem,
+    webdav: WebDAVSource,
+    normal: boolean,
+    duplicate: boolean,
+  ): PlayableSource[] {
     const albumId = String(item.parentId || item.hints?.albumId || "");
-    if (!albumId) return;
+    if (!albumId) return [];
     let album = this.cache.get<CanonicalAlbum>(`album_v2:${albumId}`);
     if (!album?.tracks.length) {
       const catalogId = Number(item.hints?.deezerAlbumId) || parseNumericId(albumId, "al-");
-      if (catalogId <= 0) return;
+      if (catalogId <= 0) return [];
       try {
         album = this.catalog.loadCanonicalAlbum(catalogId, { deadlineMs: this.env.now() + 400 });
       } catch {
-        return;
+        return [];
       }
     }
     const track = album?.tracks.find((candidate) => candidate.id === item.id);
-    if (!album || !track) return;
+    if (!album || !track) return [];
     const pref = this.settings.qualityPreference;
-    let paths = webdav.folders(album);
+    type Folder = ReturnType<WebDAVSource["indexedFolders"]>[number];
+    const attempted = new Set<string>();
+    const sameRelease = (folder: Folder) => folder.path.replace(/-FTP\/$/i, "/");
+    const isDuplicate = (folder: Folder) => /-FTP$/i.test(folder.title);
+    const matchFolders = (paths: Folder[]): PlayableSource[] => {
+      const ranked = paths
+        .filter((folder) => !attempted.has(folder.path) && (isDuplicate(folder) ? duplicate : normal))
+        .map((folder) => ({
+          folder,
+          ...preScoreAlbumCandidate({ title: folder.title.replace(/-FTP$/i, "") }, album, pref),
+        }))
+        .filter((candidate) => candidate.accepted)
+        .sort((a, b) => b.score - a.score || Number(isDuplicate(a.folder)) - Number(isDuplicate(b.folder)));
+
+      const matches: Array<{ folder: Folder; source: PlayableSource; score: number }> = [];
+      for (const { folder, score } of ranked.slice(0, 3)) {
+        attempted.add(folder.path);
+        const files = webdav.files(folder);
+        if (!files.length) continue;
+        const match = matchAlbumReleaseFiles(album, folder.title, files, pref);
+        const index = match.matched ? match.tracks[item.id]?.fileIndex : undefined;
+        if (index === undefined || !files[index]) continue;
+        matches.push({
+          folder,
+          source: webdav.source(files[index], track.durationSec, isDuplicate(folder)),
+          score: score + match.quality.points + match.averageConfidence,
+        });
+      }
+
+      matches.sort((a, b) => b.score - a.score);
+      const best = matches[0];
+      if (!best) return [];
+      // Keep the alternate copy for an open-time failure. The regular copy
+      // comes first whenever both map this exact track in the same release.
+      return matches
+        .filter((match) => sameRelease(match.folder) === sameRelease(best.folder))
+        .sort((a, b) => Number(isDuplicate(a.folder)) - Number(isDuplicate(b.folder)))
+        .map((match) => match.source);
+    };
+
+    const indexed = matchFolders(webdav.indexedFolders(album));
+    if (indexed.length) return indexed;
+    const fromFeed = matchFolders(webdav.folders(album));
+    if (fromFeed.length) return fromFeed;
     const searchBudget = webdav.searchBudgetMs();
-    if (paths.length === 0 && searchBudget >= 300) {
-      const query = indexerQueryText(`${album.artistName} ${album.title}`);
-      const { candidates } = this.runMemoizedIndexerSearch(
-        `scene-ftp:${album.id}`,
-        query,
-        this.settings.newznabCategories,
-        searchBudget,
-        true,
-      );
-      paths = webdav.foldersFromReleaseNames(candidates.flatMap((candidate) => candidate.title ? [candidate.title] : []));
-    }
-    const folders = paths
-      .map((folder) => ({ folder, ...preScoreAlbumCandidate({ title: folder.title }, album, pref) }))
-      .filter((candidate) => candidate.accepted)
-      .sort((a, b) => b.score - a.score);
-    let best: { source: PlayableSource; score: number } | undefined;
-    for (const { folder, score } of folders.slice(0, 3)) {
-      const files = webdav.files(folder);
-      if (!files.length) continue;
-      const match = matchAlbumReleaseFiles(album, folder.title, files, pref);
-      const index = match.matched ? match.tracks[item.id]?.fileIndex : undefined;
-      if (index === undefined) continue;
-      const rank = score + match.quality.points + match.averageConfidence;
-      if (!best || rank > best.score) best = { source: webdav.source(files[index], track.durationSec), score: rank };
-    }
-    return best?.source;
+    if (searchBudget < 300) return [];
+    const query = indexerQueryText(`${album.artistName} ${album.title}`);
+    if (!query) return [];
+    const { candidates } = this.runMemoizedIndexerSearch(
+      `scene-ftp:${album.id}`,
+      query,
+      this.settings.newznabCategories,
+      searchBudget,
+      true,
+    );
+    return matchFolders(webdav.foldersFromReleaseNames(candidates.flatMap((candidate) => candidate.title ? [candidate.title] : [])));
   }
 
   /**

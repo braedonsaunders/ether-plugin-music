@@ -97,7 +97,12 @@ export function defaultHostEnv(): HostEnv {
     },
     http: {
       fetch: (req) => g.http.fetch(req),
+      fetchToCache: g.http.fetchToCache ? (req) => g.http.fetchToCache(req) : undefined,
     },
+    cache: g.cache?.read && g.cache?.delete ? {
+      read: (ref, range) => g.cache.read(ref, range),
+      delete: (ref) => g.cache.delete(ref),
+    } : undefined,
     secret: g.secret?.set ? {
       get: (key) => {
         try {
