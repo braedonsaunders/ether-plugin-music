@@ -17,7 +17,7 @@ import { SUBSONIC_PREFIX, SubsonicAdapter, hostedSubsonicHost, setServerVersion 
 import { QobuzSource } from "./qobuz.ts";
 import { WebDAVSource } from "./webdav.ts";
 
-export const PLUGIN_VERSION = "0.4.5";
+export const PLUGIN_VERSION = "0.4.6";
 setServerVersion(PLUGIN_VERSION);
 
 function parseBody(req: EtherRequest): Record<string, any> {
