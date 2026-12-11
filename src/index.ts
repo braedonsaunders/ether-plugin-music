@@ -15,8 +15,9 @@ import { MusicCatalog } from "./catalog.ts";
 import { AlbumResolver, deadlineBudgetMs } from "./resolver.ts";
 import { SUBSONIC_PREFIX, SubsonicAdapter, hostedSubsonicHost, setServerVersion } from "./subsonic.ts";
 import { QobuzSource } from "./qobuz.ts";
+import { WebDAVSource } from "./webdav.ts";
 
-export const PLUGIN_VERSION = "0.4.4";
+export const PLUGIN_VERSION = "0.4.5";
 setServerVersion(PLUGIN_VERSION);
 
 function parseBody(req: EtherRequest): Record<string, any> {
@@ -53,7 +54,8 @@ export function createHandler(env?: HostEnv, subsonicHost?: () => import("./subs
     const lrc = new LrclibClient(host, cache);
     const catalog = new MusicCatalog(host, cache, dz, mb, settings);
     const qobuz = new QobuzSource(host, rawSettings);
-    const resolver = new AlbumResolver(host, cache, catalog, settings, qobuz);
+    const webdav = new WebDAVSource(host, cache, rawSettings);
+    const resolver = new AlbumResolver(host, cache, catalog, settings, qobuz, webdav);
 
     const body = parseBody(req);
 
@@ -219,6 +221,20 @@ export function createHandler(env?: HostEnv, subsonicHost?: () => import("./subs
       if (path === "/ether/v1/kinds/music/resolve") {
         const resolveReq = body as KindResolveRequest;
         return { status: 200, body: resolver.resolve(resolveReq, deadlineBudgetMs(req.headers, host.now())) };
+      }
+
+      if (path === "/ether/action/scene-ftp-status") {
+        return { status: 200, body: { status: webdav.connectionStatus() ?? null } };
+      }
+
+      if (path === "/ether/scene-ftp-index" || path === "/ether/action/scene-ftp-index") {
+        if (path === "/ether/action/scene-ftp-index" && webdav.start(undefined, true)) webdav.requestIndex(true);
+        return { status: 200, body: webdav.indexRequested() ? { job: WebDAVSource.indexJob } : {} };
+      }
+
+      if (path === WebDAVSource.indexJob) {
+        const indexed = webdav.buildIndex();
+        return { status: indexed === 0 ? 503 : 200, body: { sectionsIndexed: indexed } };
       }
 
       // 7. Async album resolution job (deduplicated by Ether resolver pool)

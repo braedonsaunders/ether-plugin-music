@@ -182,6 +182,13 @@ export interface PlayableSource {
   durationSec?: number;
   url?: string;
   expiresAt?: number;
+  connections?: number;
+  /** Ether resolves the current settings and binds the sign-in to the share origin. */
+  httpBasicAuth?: {
+    addressSetting: string;
+    usernameSetting: string;
+    passwordSecret: string;
+  };
   headers?: Record<string, string>;
   release?: ReleaseHint;
 }
@@ -244,6 +251,14 @@ export interface HostEnv {
   };
   http: {
     fetch: (req: HttpFetchRequest) => HttpFetchResponse;
+    fetchToCache?: (
+      req: HttpFetchRequest & { libraryKey: string; name: string },
+    ) => { blob: string; size: number; status: number };
+  };
+  cache?: {
+    put: (libraryKey: string, name: string, text: string) => { blob: string };
+    read: (ref: string, range: { offset: number; length: number }) => { bodyBase64: string; size: number };
+    delete: (ref: string) => void;
   };
   secret?: {
     get: (key: string) => string;

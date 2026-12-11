@@ -1,8 +1,8 @@
 {
   "id": "ether.music",
   "name": "Music",
-  "version": "0.4.4",
-  "description": "Curated music discovery, live catalogue search across artists, albums, tracks and video concerts, playback through your Ether indexers and debrid sources, and a Subsonic / OpenSubsonic server for Symfonium, Feishin, Amperfy, Substreamer and other Subsonic apps.",
+  "version": "0.4.5",
+  "description": "Curated music discovery, live catalogue search across artists, albums, tracks and video concerts, playback through Scene-FTP, your Ether indexers and debrid sources, and a Subsonic / OpenSubsonic server for Symfonium, Feishin, Amperfy, Substreamer and other Subsonic apps.",
   "ether": {
     "protocol": 1,
     "kind": "content",
@@ -17,9 +17,16 @@
       "entry": "src/index.ts",
       "limits": {
         "poolSize": 4,
-        "memoryBytes": 134217728
+        "memoryBytes": 134217728,
+        "fetchBytes": 536870912
       }
     },
+    "schedule": [
+      {
+        "every": "15m",
+        "call": "/ether/scene-ftp-index"
+      }
+    ],
     "capabilities": [
       "catalog_provider",
       "kind_resolver",
@@ -37,14 +44,16 @@
         "v3.sg.media-imdb.com",
         "www.qobuz.com",
         "play.qobuz.com",
-        "streaming-qobuz-std.akamaized.net"
+        "streaming-qobuz-std.akamaized.net",
+        "scene-ftp.com"
       ],
       "secrets": [
         "qobuzEmail",
         "qobuzPassword",
         "qobuzToken",
         "qobuzApp",
-        "qobuzSession"
+        "qobuzSession",
+        "webdavPassword"
       ]
     },
     "settings": {
@@ -171,6 +180,28 @@
           "kind": "secret",
           "title": "Qobuz sign-in token",
           "description": "Use this if you sign in with Google. At play.qobuz.com, open your browser’s Network tab and copy X-User-Auth-Token from a Qobuz request."
+        },
+        "webdavAddress": {
+          "type": "string",
+          "kind": "hidden",
+          "title": "$t:scene_ftp_address",
+          "default": "https://scene-ftp.com/webdav/"
+        },
+        "webdavUsername": {
+          "type": "string",
+          "title": "$t:scene_ftp_username"
+        },
+        "webdavPassword": {
+          "type": "string",
+          "title": "$t:scene_ftp_password",
+          "kind": "secret"
+        },
+        "webdavConnections": {
+          "type": "integer",
+          "title": "$t:scene_ftp_connections",
+          "minimum": 1,
+          "maximum": 2,
+          "default": 2
         }
       }
     },
@@ -837,6 +868,24 @@
       ],
       "integrations": [
         {
+          "key": "scene-ftp",
+          "role": "source",
+          "label": "$t:scene_ftp_name",
+          "description": "$t:scene_ftp_description",
+          "mediaKinds": [
+            "music"
+          ],
+          "requiredFields": [
+            "webdavUsername",
+            "webdavPassword"
+          ],
+          "settings": [
+            "webdavUsername",
+            "webdavPassword",
+            "webdavConnections"
+          ]
+        },
+        {
           "key": "qobuz",
           "role": "enrichment",
           "label": "Qobuz",
@@ -856,6 +905,9 @@
           "testRoute": "/ether/v1/setup/test-qobuz"
         }
       ]
+    },
+    "strings": {
+      "en": "i18n/en.json"
     }
   }
 }

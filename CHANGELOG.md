@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.4.5
+
+- Scene-FTP: play music from your Scene-FTP account first, with a daily name index
+
 ## 0.4.1
 
 - The Qobuz connection test waits long enough to download the Qobuz web player, and says which step failed.

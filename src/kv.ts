@@ -97,7 +97,13 @@ export function defaultHostEnv(): HostEnv {
     },
     http: {
       fetch: (req) => g.http.fetch(req),
+      fetchToCache: g.http.fetchToCache ? (req) => g.http.fetchToCache(req) : undefined,
     },
+    cache: g.cache?.read && g.cache?.delete && g.cache?.put ? {
+      put: (library, name, body) => g.cache.put(library, name, body),
+      read: (ref, range) => g.cache.read(ref, range),
+      delete: (ref) => g.cache.delete(ref),
+    } : undefined,
     secret: g.secret?.set ? {
       get: (key) => {
         try {
@@ -184,7 +190,7 @@ const BULKY_RAW_DEEZER_PREFIXES = [
 
 const BLOAT_SWEPT_KEY = "kv:bloat_swept:v1";
 
-function isQuotaError(err: unknown): boolean {
+export function isQuotaError(err: unknown): boolean {
   if (!err) return false;
   const msg = typeof err === "string" ? err : String((err as { message?: unknown }).message || err);
   const code = extractFaultCode(err, msg);

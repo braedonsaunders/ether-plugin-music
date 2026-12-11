@@ -1,0 +1,8 @@
+{
+  "scene_ftp_name": "Scene-FTP",
+  "scene_ftp_address": "Scene-FTP address",
+  "scene_ftp_username": "Username",
+  "scene_ftp_password": "Password",
+  "scene_ftp_connections": "Connections",
+  "scene_ftp_description": "Play music from Scene-FTP first when it has a matching track."
+}

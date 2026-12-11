@@ -4,6 +4,12 @@ Ether content plugin for a full music library. It covers artists, albums and tra
 
 Install it from **Plugins › Marketplace** in Ether.
 
+## Scene-FTP
+
+In **Integrations › Scene-FTP**, enter your **Username** and **Password**. **Connections** defaults to 2, the free account limit.
+
+The first track request queues a Scene-FTP music list update. Music builds it in the background and refreshes it at most once a day when there has been another request. While the list is building, Music can still use release names from your audio indexers. If it can't find or open a matching file, playback uses your other sources.
+
 ## Qobuz
 
 Sign in with your Qobuz subscription to play in lossless and hi-res. Anything Qobuz cannot play goes through your other sources.
