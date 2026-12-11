@@ -86,10 +86,18 @@ export class WebDAVIndex {
     // The scheduler checks demand. Play never awaits the indexing job, and
     // there is no listing request until somebody actually asks for a track.
     try {
-      this.put(this.key("requested"), this.scope);
+      this.env.kv.put(this.key("requested"), this.scope);
     } catch {
       // The ordinary audio sources can still answer this play.
     }
+  }
+
+  requested(): boolean {
+    return (
+      this.supported &&
+      this.needsAttempt() &&
+      this.env.kv.get(this.key("requested")) === this.scope
+    );
   }
 
   private needsAttempt(): boolean {
@@ -192,14 +200,14 @@ export class WebDAVIndex {
     rootURL: string,
     authorization: string,
     readName: (href: string, section: MusicSection) => string | null,
-  ): number {
+  ): number | undefined {
     if (
       !this.env.cache ||
       !this.env.http.fetchToCache ||
       this.env.kv.get(this.key("requested")) !== this.scope ||
       !this.claimAttempt()
     )
-      return 0;
+      return;
     this.env.kv.delete(this.key("requested"));
     let completed = 0;
     for (const section of MUSIC_SECTIONS) {

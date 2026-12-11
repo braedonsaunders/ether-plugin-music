@@ -24,7 +24,7 @@
     "schedule": [
       {
         "every": "15m",
-        "call": "/ether/job/scene-ftp-index"
+        "call": "/ether/scene-ftp-index"
       }
     ],
     "capabilities": [

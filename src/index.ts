@@ -223,9 +223,13 @@ export function createHandler(env?: HostEnv, subsonicHost?: () => import("./subs
         return { status: 200, body: resolver.resolve(resolveReq, deadlineBudgetMs(req.headers, host.now())) };
       }
 
+      if (path === "/ether/scene-ftp-index") {
+        return { status: 200, body: webdav.indexRequested() ? { job: WebDAVSource.indexJob } : {} };
+      }
+
       if (path === WebDAVSource.indexJob) {
         const indexed = webdav.buildIndex();
-        return { status: 200, body: { sectionsIndexed: indexed } };
+        return { status: indexed === 0 ? 503 : 200, body: { sectionsIndexed: indexed } };
       }
 
       // 7. Async album resolution job (deduplicated by Ether resolver pool)
