@@ -224,8 +224,8 @@ export function createHandler(env?: HostEnv, subsonicHost?: () => import("./subs
       }
 
       if (path === WebDAVSource.indexJob) {
-        webdav.buildIndex();
-        return { status: 200, body: { ok: true } };
+        const indexed = webdav.buildIndex();
+        return { status: indexed ? 200 : 503, body: { ok: Boolean(indexed), sectionsIndexed: indexed } };
       }
 
       // 7. Async album resolution job (deduplicated by Ether resolver pool)

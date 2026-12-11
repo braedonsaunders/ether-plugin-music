@@ -163,11 +163,13 @@ export class WebDAVIndex {
     rootURL: string,
     authorization: string,
     readName: (href: string, section: MusicSection) => string | null,
-  ): void {
+  ): number {
     if (!this.env.cache || !this.env.http.fetchToCache || !this.claimAttempt())
-      return;
+      return 0;
+    let completed = 0;
     for (const section of MUSIC_SECTIONS) {
       let blob: string | undefined;
+      let stage = "read the listing";
       try {
         // Directory GET with Depth: 1 returns the same DAV listing. The host
         // streams this to disk; the guest only reads small, fixed-size slices.
@@ -186,13 +188,30 @@ export class WebDAVIndex {
         ) {
           throw new Error("Unexpected WebDAV listing");
         }
+        stage = "save the index";
         this.indexSection(section, blob, result.size, readName);
-      } catch {
+        completed++;
+      } catch (error) {
+        const message = error instanceof Error ? error.message : "";
+        const status = /\bHTTP (\d{3})\b/.exec(message)?.[1];
+        const reason =
+          status === "401"
+            ? "Check the username and password."
+            : status && ["402", "403", "429"].includes(status)
+              ? "Check the download allowance and connection limit."
+              : isQuotaError(error)
+                ? "Ether is out of space for the music list."
+                : /timeout|deadline/i.test(message)
+                  ? "The request took too long."
+                  : "The request failed.";
         this.env.log(
           "info",
-          "Scene-FTP could not update its " +
+          "Scene-FTP could not " +
+            stage +
+            " for " +
             (section === "LOSSLESS" ? "lossless" : "MP3") +
-            " music list.",
+            " music. " +
+            reason,
         );
       } finally {
         if (blob) {
@@ -204,6 +223,7 @@ export class WebDAVIndex {
         }
       }
     }
+    return completed;
   }
 
   private indexSection(

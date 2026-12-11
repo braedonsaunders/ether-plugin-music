@@ -177,10 +177,10 @@ export class WebDAVSource {
     return this.index.due();
   }
 
-  buildIndex(): void {
-    if (!this.start() || !this.share) return;
+  buildIndex(): number {
+    if (!this.start() || !this.share) return 0;
     const share = this.share;
-    this.index.build(
+    return this.index.build(
       share.origin + share.path,
       this.authorization,
       (href, section) => {
