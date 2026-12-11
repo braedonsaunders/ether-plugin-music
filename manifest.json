@@ -882,8 +882,7 @@
             "webdavUsername",
             "webdavPassword",
             "webdavConnections"
-          ],
-          "defaultEnabled": true
+          ]
         },
         {
           "key": "qobuz",

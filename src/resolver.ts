@@ -1,4 +1,3 @@
-import { WebDAVSource } from "./webdav.ts";
 import type {
   CachedAlbumResolution,
   CachedConcertResolution,
@@ -22,6 +21,7 @@ import type {
   VerifiedConcertRelease,
   VideoQualityPreference,
 } from "./types.ts";
+import { WebDAVSource } from "./webdav.ts";
 import { KVCache, HOUR_MS, rethrowHostFault } from "./kv.ts";
 import { MusicCatalog, parseNumericId, albumExternalId, recordingOf } from "./catalog.ts";
 import type { QobuzSource } from "./qobuz.ts";
@@ -1467,7 +1467,14 @@ export class AlbumResolver {
   /** Time left on the current /resolve call when Ether said so (X-Ether-Deadline), else undefined. */
   private callBudgetMs: number | undefined;
 
-  constructor(env: HostEnv, cache: KVCache, catalog: MusicCatalog, settings: PluginSettings, qobuz?: QobuzSource, webdav?: WebDAVSource) {
+  constructor(
+    env: HostEnv,
+    cache: KVCache,
+    catalog: MusicCatalog,
+    settings: PluginSettings,
+    qobuz?: QobuzSource,
+    webdav?: WebDAVSource,
+  ) {
     this.env = env;
     this.cache = cache;
     this.catalog = catalog;
@@ -1562,9 +1569,16 @@ export class AlbumResolver {
     if (!webdav?.start(budgetMs)) return;
     const albumId = String(item.parentId || item.hints?.albumId || "");
     if (!albumId) return;
-    // The catalogue fills this when it publishes album tracks. Avoid a new
-    // metadata request ahead of the existing playback resolver.
-    const album = this.cache.get<CanonicalAlbum>(`album_v2:${albumId}`);
+    let album = this.cache.get<CanonicalAlbum>(`album_v2:${albumId}`);
+    if (!album?.tracks.length) {
+      const catalogId = Number(item.hints?.deezerAlbumId) || parseNumericId(albumId, "al-");
+      if (catalogId <= 0) return;
+      try {
+        album = this.catalog.loadCanonicalAlbum(catalogId, { deadlineMs: this.env.now() + 400 });
+      } catch {
+        return;
+      }
+    }
     const track = album?.tracks.find((candidate) => candidate.id === item.id);
     if (!album || !track) return;
     const pref = this.settings.qualityPreference;
