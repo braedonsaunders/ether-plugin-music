@@ -425,6 +425,7 @@ export class WebDAVSource {
   ): PlayableSource {
     return {
       id: duplicate ? WebDAVSource.duplicateId : SOURCE_ID,
+      label: "Scene-FTP",
       pattern: "range",
       mime: /\.flac$/i.test(file.path) ? "audio/flac" : "audio/mpeg",
       url: file.url,
