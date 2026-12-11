@@ -4,6 +4,12 @@ Ether content plugin for a full music library. It covers artists, albums and tra
 
 Install it from **Plugins › Marketplace** in Ether.
 
+## WebDAV music share
+
+In **Integrations › WebDAV music share**, enter your HTTPS **WebDAV share address**, **Music search feed address**, **WebDAV username**, and **WebDAV password**. Use a feed on the same server that returns release folder links and accepts a title filter. Keep any music-folder scope in the feed address. Approve the server address in the Music plugin's permissions when Ether asks.
+
+Music checks the share when you play a track and uses your other sources when it can't find or open a matching file. **Connections per track** defaults to 2. Use 1 if your share has a low connection limit and you often listen on multiple devices.
+
 ## Qobuz
 
 Sign in with your Qobuz subscription to play in lossless and hi-res. Anything Qobuz cannot play goes through your other sources.

@@ -182,6 +182,13 @@ export interface PlayableSource {
   durationSec?: number;
   url?: string;
   expiresAt?: number;
+  connections?: number;
+  /** Ether resolves the current settings and binds the sign-in to the share origin. */
+  httpBasicAuth?: {
+    addressSetting: string;
+    usernameSetting: string;
+    passwordSecret: string;
+  };
   headers?: Record<string, string>;
   release?: ReleaseHint;
 }

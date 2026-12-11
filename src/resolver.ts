@@ -1,3 +1,4 @@
+import { WebDAVSource } from "./webdav.ts";
 import type {
   CachedAlbumResolution,
   CachedConcertResolution,
@@ -1462,15 +1463,17 @@ export class AlbumResolver {
   private catalog: MusicCatalog;
   private settings: PluginSettings;
   private qobuz?: QobuzSource;
+  private webdav?: WebDAVSource;
   /** Time left on the current /resolve call when Ether said so (X-Ether-Deadline), else undefined. */
   private callBudgetMs: number | undefined;
 
-  constructor(env: HostEnv, cache: KVCache, catalog: MusicCatalog, settings: PluginSettings, qobuz?: QobuzSource) {
+  constructor(env: HostEnv, cache: KVCache, catalog: MusicCatalog, settings: PluginSettings, qobuz?: QobuzSource, webdav?: WebDAVSource) {
     this.env = env;
     this.cache = cache;
     this.catalog = catalog;
     this.settings = settings;
     this.qobuz = qobuz;
+    this.webdav = webdav;
   }
 
   /**
@@ -1492,6 +1495,14 @@ export class AlbumResolver {
     const excluded = new Set(
       (Array.isArray(req.client?.exclude) ? req.client!.exclude : []).map((s) => String(s))
     );
+    const skipWebDAV = excluded.delete(WebDAVSource.id);
+    if (skipWebDAV && hostRefusedIds(req).has(WebDAVSource.id)) {
+      this.webdav?.noteRefusedPlayback();
+    }
+    if (!skipWebDAV && item.level === "track" && (!req.source || req.source === WebDAVSource.id)) {
+      const source = this.resolveWebDAV(item, budgetMs);
+      if (source) return { sources: [source], ttlSec: 60 };
+    }
     const skipQobuz = excluded.delete("qobuz");
     if (!skipQobuz && item.level === "track" && (!req.source || req.source === "qobuz")) {
       const source = this.qobuz?.resolve(item, this.settings.qobuzQuality ?? "best");
@@ -1544,6 +1555,34 @@ export class AlbumResolver {
     const sources = this.buildTrackSources(item, fresh.releases, excluded);
     if (sources.length === 0) return this.resolveRecording(item, excluded, NEGATIVE_RESPONSE_EMPTY_TTL_SEC);
     return { sources, ttlSec: 3600 };
+  }
+
+  private resolveWebDAV(item: KindItem, budgetMs?: number): PlayableSource | undefined {
+    const webdav = this.webdav;
+    if (!webdav?.start(budgetMs)) return;
+    const albumId = String(item.parentId || item.hints?.albumId || "");
+    if (!albumId) return;
+    // The catalogue fills this when it publishes album tracks. Avoid a new
+    // metadata request ahead of the existing playback resolver.
+    const album = this.cache.get<CanonicalAlbum>(`album_v2:${albumId}`);
+    const track = album?.tracks.find((candidate) => candidate.id === item.id);
+    if (!album || !track) return;
+    const pref = this.settings.qualityPreference;
+    const folders = webdav.folders(album)
+      .map((folder) => ({ folder, ...preScoreAlbumCandidate({ title: folder.title }, album, pref) }))
+      .filter((candidate) => candidate.accepted)
+      .sort((a, b) => b.score - a.score);
+    let best: { source: PlayableSource; score: number } | undefined;
+    for (const { folder, score } of folders.slice(0, 3)) {
+      const files = webdav.files(folder);
+      if (!files.length) continue;
+      const match = matchAlbumReleaseFiles(album, folder.title, files, pref);
+      const index = match.matched ? match.tracks[item.id]?.fileIndex : undefined;
+      if (index === undefined) continue;
+      const rank = score + match.quality.points + match.averageConfidence;
+      if (!best || rank > best.score) best = { source: webdav.source(files[index], track.durationSec), score: rank };
+    }
+    return best?.source;
   }
 
   /**

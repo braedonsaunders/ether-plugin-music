@@ -16,7 +16,9 @@ import { AlbumResolver, deadlineBudgetMs } from "./resolver.ts";
 import { SUBSONIC_PREFIX, SubsonicAdapter, hostedSubsonicHost, setServerVersion } from "./subsonic.ts";
 import { QobuzSource } from "./qobuz.ts";
 
-export const PLUGIN_VERSION = "0.4.4";
+import { WebDAVSource } from "./webdav.ts";
+
+export const PLUGIN_VERSION = "0.4.5";
 setServerVersion(PLUGIN_VERSION);
 
 function parseBody(req: EtherRequest): Record<string, any> {
@@ -53,7 +55,7 @@ export function createHandler(env?: HostEnv, subsonicHost?: () => import("./subs
     const lrc = new LrclibClient(host, cache);
     const catalog = new MusicCatalog(host, cache, dz, mb, settings);
     const qobuz = new QobuzSource(host, rawSettings);
-    const resolver = new AlbumResolver(host, cache, catalog, settings, qobuz);
+    const resolver = new AlbumResolver(host, cache, catalog, settings, qobuz, new WebDAVSource(host, cache, rawSettings));
 
     const body = parseBody(req);
 

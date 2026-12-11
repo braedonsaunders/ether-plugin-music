@@ -4,5 +4,6 @@
   "webdav_feed": "Music search feed address",
   "webdav_username": "WebDAV username",
   "webdav_password": "WebDAV password",
-  "webdav_connections": "Connections per track"
+  "webdav_connections": "Connections per track",
+  "webdav_description": "Play music from your own share first when it has a matching track."
 }
