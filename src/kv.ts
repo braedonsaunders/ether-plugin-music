@@ -189,7 +189,7 @@ const BULKY_RAW_DEEZER_PREFIXES = [
 
 const BLOAT_SWEPT_KEY = "kv:bloat_swept:v1";
 
-function isQuotaError(err: unknown): boolean {
+export function isQuotaError(err: unknown): boolean {
   if (!err) return false;
   const msg = typeof err === "string" ? err : String((err as { message?: unknown }).message || err);
   const code = extractFaultCode(err, msg);

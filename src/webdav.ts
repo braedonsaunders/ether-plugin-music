@@ -145,7 +145,7 @@ export class WebDAVSource {
         : 2;
     this.scope =
       "dav_v1:" + md5(JSON.stringify([this.share, this.feed, this.username]));
-    this.index = new WebDAVIndex(env, this.scope);
+    this.index = new WebDAVIndex(env, cache, this.scope);
   }
 
   start(budgetMs?: number): boolean {

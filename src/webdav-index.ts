@@ -1,4 +1,4 @@
-import { DAY_MS } from "./kv.ts";
+import { DAY_MS, isQuotaError, KVCache } from "./kv.ts";
 import { coreReleaseTitle, isVariousArtists } from "./normalize.ts";
 import type { CanonicalAlbum, HostEnv } from "./types.ts";
 
@@ -58,6 +58,7 @@ function shardFor(key: string): number {
 export class WebDAVIndex {
   constructor(
     private readonly env: HostEnv,
+    private readonly cache: KVCache,
     private readonly scope: string,
   ) {}
 
@@ -95,11 +96,11 @@ export class WebDAVIndex {
     // KV has no compare-and-swap. A contender announces itself before
     // assigning a ticket. Another contender yields while it is choosing
     // (ticket 0) or when that contender has an earlier ticket.
-    this.env.kv.put(key, expires + ":0");
+    this.put(key, expires + ":0");
     try {
       const ticket =
         1 + Math.max(0, ...this.claims().map((claim) => claim.ticket));
-      this.env.kv.put(key, expires + ":" + ticket);
+      this.put(key, expires + ":" + ticket);
       const claims = this.claims();
       if (
         claims.some(
@@ -112,7 +113,7 @@ export class WebDAVIndex {
       )
         return false;
       if (this.env.now() >= expires || !this.needsAttempt()) return false;
-      this.env.kv.put(this.key("attempt"), String(this.env.now()));
+      this.put(this.key("attempt"), String(this.env.now()));
       return true;
     } finally {
       this.env.kv.delete(key);
@@ -220,10 +221,7 @@ export class WebDAVIndex {
     const flush = () => {
       for (const [shard, titles] of shards) {
         const key = prefix + shard;
-        this.env.kv.put(
-          key,
-          (this.env.kv.get(key) ?? "") + titles.join("\n") + "\n",
-        );
+        this.put(key, (this.env.kv.get(key) ?? "") + titles.join("\n") + "\n");
       }
       shards.clear();
       pendingChars = 0;
@@ -282,10 +280,30 @@ export class WebDAVIndex {
         throw new Error("Incomplete WebDAV listing");
       }
       flush();
-      this.env.kv.put(prefix + "ready", this.scope);
+      this.put(prefix + "ready", this.scope);
+      this.env.log(
+        "info",
+        "Scene-FTP indexed " + count + " releases in " + section + ".",
+      );
     } catch (error) {
       this.clearSection(prefix);
       throw error;
+    }
+  }
+
+  private put(key: string, value: string): void {
+    for (let attempt = 0; ; attempt++) {
+      try {
+        this.env.kv.put(key, value);
+        return;
+      } catch (error) {
+        if (
+          !isQuotaError(error) ||
+          attempt >= 4 ||
+          !this.cache.evictForSpace(24, key)
+        )
+          throw error;
+      }
     }
   }
 
