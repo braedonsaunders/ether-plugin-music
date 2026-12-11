@@ -1,9 +1,8 @@
 {
-  "webdav_share": "WebDAV music share",
-  "webdav_address": "WebDAV share address",
-  "webdav_feed": "Music search feed address",
-  "webdav_username": "WebDAV username",
-  "webdav_password": "WebDAV password",
-  "webdav_connections": "Connections per track",
-  "webdav_description": "Play music from your own share first when it has a matching track."
+  "scene_ftp_name": "Scene-FTP",
+  "scene_ftp_address": "Scene-FTP address",
+  "scene_ftp_username": "Username",
+  "scene_ftp_password": "Password",
+  "scene_ftp_connections": "Connections",
+  "scene_ftp_description": "Play music from Scene-FTP first when it has a matching track."
 }

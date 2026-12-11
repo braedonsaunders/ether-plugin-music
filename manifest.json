@@ -2,7 +2,7 @@
   "id": "ether.music",
   "name": "Music",
   "version": "0.4.5",
-  "description": "Curated music discovery, live catalogue search across artists, albums, tracks and video concerts, playback through your Ether indexers and debrid sources, and a Subsonic / OpenSubsonic server for Symfonium, Feishin, Amperfy, Substreamer and other Subsonic apps.",
+  "description": "Curated music discovery, live catalogue search across artists, albums, tracks and video concerts, playback through Scene-FTP, your Ether indexers and debrid sources, and a Subsonic / OpenSubsonic server for Symfonium, Feishin, Amperfy, Substreamer and other Subsonic apps.",
   "ether": {
     "protocol": 1,
     "kind": "content",
@@ -38,7 +38,7 @@
         "www.qobuz.com",
         "play.qobuz.com",
         "streaming-qobuz-std.akamaized.net",
-        "operator"
+        "scene-ftp.com"
       ],
       "secrets": [
         "qobuzEmail",
@@ -176,26 +176,24 @@
         },
         "webdavAddress": {
           "type": "string",
-          "title": "$t:webdav_address"
-        },
-        "webdavFeed": {
-          "type": "string",
-          "title": "$t:webdav_feed"
+          "kind": "hidden",
+          "title": "$t:scene_ftp_address",
+          "default": "https://scene-ftp.com/webdav/"
         },
         "webdavUsername": {
           "type": "string",
-          "title": "$t:webdav_username"
+          "title": "$t:scene_ftp_username"
         },
         "webdavPassword": {
           "type": "string",
-          "title": "$t:webdav_password",
+          "title": "$t:scene_ftp_password",
           "kind": "secret"
         },
         "webdavConnections": {
           "type": "integer",
-          "title": "$t:webdav_connections",
+          "title": "$t:scene_ftp_connections",
           "minimum": 1,
-          "maximum": 6,
+          "maximum": 2,
           "default": 2
         }
       }
@@ -863,22 +861,18 @@
       ],
       "integrations": [
         {
-          "key": "webdav",
+          "key": "scene-ftp",
           "role": "enrichment",
-          "label": "$t:webdav_share",
-          "description": "$t:webdav_description",
+          "label": "$t:scene_ftp_name",
+          "description": "$t:scene_ftp_description",
           "mediaKinds": [
             "music"
           ],
           "requiredFields": [
-            "webdavAddress",
-            "webdavFeed",
             "webdavUsername",
             "webdavPassword"
           ],
           "settings": [
-            "webdavAddress",
-            "webdavFeed",
             "webdavUsername",
             "webdavPassword",
             "webdavConnections"

@@ -9,7 +9,10 @@ import type {
   ReleaseFile,
 } from "./types.ts";
 
-const SOURCE_ID = "webdav";
+const SOURCE_ID = "scene-ftp";
+const SHARE_ADDRESS = "https://scene-ftp.com/webdav/";
+const SEARCH_FEED = "https://scene-ftp.com/api/rss/uploads";
+const SCENE_NAME = /[-_]\d{4}[-_][\w.]+(?:-FTP)?$/iu;
 const FOLDER_TTL_MS = 60 * 60 * 1000;
 const SEARCH_TTL_MS = 10 * 60 * 1000;
 const SEARCH_LIMIT = 24;
@@ -128,13 +131,13 @@ export class WebDAVSource {
     private readonly cache: KVCache,
     settings: Record<string, unknown>,
   ) {
-    this.enabled = settings["integration.webdav.enabled"] !== false;
-    this.share = address(String(settings.webdavAddress || ""));
-    this.feed = address(String(settings.webdavFeed || ""));
+    this.enabled = settings["integration.scene-ftp.enabled"] !== false;
+    this.share = address(SHARE_ADDRESS);
+    this.feed = address(SEARCH_FEED);
     this.username = String(settings.webdavUsername || "").trim();
     const connections = Number(settings.webdavConnections ?? 2);
     this.connections =
-      Number.isInteger(connections) && connections >= 1 && connections <= 6
+      Number.isInteger(connections) && connections >= 1 && connections <= 2
         ? connections
         : 2;
     this.scope =
@@ -168,7 +171,7 @@ export class WebDAVSource {
 
   noteRefusedPlayback(): void {
     this.pause(
-      "The music share could not open the track. Check its sign-in, download allowance, and connection limit.",
+      "Scene-FTP could not open the track. Check its sign-in, download allowance, and connection limit.",
       30_000,
     );
   }
@@ -180,7 +183,11 @@ export class WebDAVSource {
     this.env.log("info", reason);
   }
 
-  private fetch(req: HttpFetchRequest, expected: number): string | undefined {
+  private fetch(
+    req: HttpFetchRequest,
+    expected: number,
+    searching = false,
+  ): string | undefined {
     const remaining = this.deadline - this.env.now();
     if (remaining < 100) return;
     let response;
@@ -195,14 +202,18 @@ export class WebDAVSource {
       return;
     }
     if (response.status === expected) return response.body;
-    if ([402, 403, 429].includes(response.status)) {
+    if (searching && response.status === 503) {
+      this.cache.set(this.scope + ":feed-unavailable", true, SEARCH_TTL_MS);
+    } else if (!searching && response.status === 404) {
+      return "";
+    } else if ([402, 403, 429].includes(response.status)) {
       this.pause(
-        "The music share refused access. Check its download allowance and connection limit.",
+        "Scene-FTP refused access. Check its download allowance and connection limit.",
         SEARCH_TTL_MS,
       );
     } else if (response.status === 401) {
       this.pause(
-        "The music share refused the sign-in. Check the username and password.",
+        "Scene-FTP refused the sign-in. Check the username and password.",
         30_000,
       );
     }
@@ -214,17 +225,18 @@ export class WebDAVSource {
     const cached = this.cache.get<Folder[]>(key);
     if (cached) return cached;
 
-    // Preserve the owner's folder scope and time window. Authenticate separately.
-    const terms = normalizeText(album.title) || album.title.trim();
+    if (this.cache.get(this.scope + ":feed-unavailable")) return [];
+    const terms = [album.artistName, album.title]
+      .map((part) => normalizeText(part) || part.trim())
+      .filter(Boolean)
+      .join(" ");
     if (!terms) return [];
-    const params = this.feed.query
-      .slice(1)
-      .split("&")
-      .filter((part) => /^(hours|folderID|path)=/i.test(part));
-    params.push("limit=" + SEARCH_LIMIT, "filter=" + encodeURIComponent(terms));
+    const query =
+      "?limit=" + SEARCH_LIMIT + "&filter=" + encodeURIComponent(terms);
     const xml = this.fetch(
-      { url: this.feed.origin + this.feed.path + "?" + params.join("&") },
+      { url: this.feed.origin + this.feed.path + query },
       200,
+      true,
     );
     if (!xml || !/<(?:[\w.-]+:)?rss\b/i.test(xml)) return [];
 
@@ -251,12 +263,40 @@ export class WebDAVSource {
         directory.slice(0, -1).split("/").pop() || "",
       );
       // Require a release folder instead of listing arbitrary feed targets.
-      if (!/[-_]\d{4}[-_][\w.]+$/u.test(title)) continue;
+      if (!SCENE_NAME.test(title)) continue;
       folders.set(directory, { path: directory, title });
     }
     const result = [...folders.values()];
     this.cache.set(key, result, SEARCH_TTL_MS);
     return result;
+  }
+
+  searchBudgetMs(): number {
+    if (this.cache.get(this.scope + ":pause")) return 0;
+    return Math.max(0, Math.min(650, this.deadline - this.env.now() - 400));
+  }
+
+  // Scene-FTP's music view flattens monthly folders and spells underscores as spaces.
+  // Probe exact release paths from search results without listing either music section.
+  foldersFromReleaseNames(titles: string[]): Folder[] {
+    if (!this.share) return [];
+    const folders = new Map<string, Folder>();
+    for (const title of titles) {
+      if (!SCENE_NAME.test(title) || /[/\\\x00-\x1f\x7f]/.test(title)) continue;
+      const name = title.replace(/_/g, " ").trim();
+      const section = /(?:^|[- ])FLAC(?:[- ]|$)/i.test(name)
+        ? "LOSSLESS"
+        : "MP3";
+      const path =
+        this.share.path +
+        "media/MUSIC/" +
+        section +
+        "/" +
+        encodeURIComponent(name) +
+        "/";
+      folders.set(path, { path, title: name });
+    }
+    return [...folders.values()];
   }
 
   files(folder: Folder): AudioFile[] {
@@ -276,7 +316,11 @@ export class WebDAVSource {
       },
       207,
     );
-    if (!xml) return [];
+    if (xml === undefined) return [];
+    if (!xml) {
+      this.cache.set(key, [], SEARCH_TTL_MS);
+      return [];
+    }
 
     const files: AudioFile[] = [];
     const seen = new Set<string>();

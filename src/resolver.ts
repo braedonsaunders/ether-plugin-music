@@ -1582,7 +1582,20 @@ export class AlbumResolver {
     const track = album?.tracks.find((candidate) => candidate.id === item.id);
     if (!album || !track) return;
     const pref = this.settings.qualityPreference;
-    const folders = webdav.folders(album)
+    let paths = webdav.folders(album);
+    const searchBudget = webdav.searchBudgetMs();
+    if (paths.length === 0 && searchBudget >= 300) {
+      const query = indexerQueryText(`${album.artistName} ${album.title}`);
+      const { candidates } = this.runMemoizedIndexerSearch(
+        `scene-ftp:${album.id}`,
+        query,
+        this.settings.newznabCategories,
+        searchBudget,
+        true,
+      );
+      paths = webdav.foldersFromReleaseNames(candidates.flatMap((candidate) => candidate.title ? [candidate.title] : []));
+    }
+    const folders = paths
       .map((folder) => ({ folder, ...preScoreAlbumCandidate({ title: folder.title }, album, pref) }))
       .filter((candidate) => candidate.accepted)
       .sort((a, b) => b.score - a.score);
