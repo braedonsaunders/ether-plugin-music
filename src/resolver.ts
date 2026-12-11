@@ -1604,7 +1604,9 @@ export class AlbumResolver {
           ...preScoreAlbumCandidate({ title: folder.title.replace(/-FTP$/i, "") }, album, pref),
         }))
         .filter((candidate) => candidate.accepted)
-        .sort((a, b) => b.score - a.score || Number(isDuplicate(a.folder)) - Number(isDuplicate(b.folder)));
+        .sort((a, b) => b.score - a.score ||
+          sameRelease(a.folder).localeCompare(sameRelease(b.folder)) ||
+          Number(isDuplicate(a.folder)) - Number(isDuplicate(b.folder)));
 
       const matches: Array<{ folder: Folder; source: PlayableSource; score: number }> = [];
       for (const { folder, score } of ranked.slice(0, 3)) {

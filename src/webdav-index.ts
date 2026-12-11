@@ -9,7 +9,7 @@ const READ_BYTES = 512 * 1024;
 const MAX_BYTES = 512 * 1024 * 1024;
 const FLUSH_CHARS = 2 * 1024 * 1024;
 const SHARD_COUNT = 256;
-const KEY = "scene-ftp:index:v1:";
+const KEY = "scene-ftp:index:v2:";
 const LIBRARY_KEY = "pk-ether-music-music";
 const BASE64 =
   "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
@@ -65,7 +65,7 @@ export class WebDAVIndex {
   }
 
   due(): boolean {
-    const lastAttempt = this.env.kv.get(this.key("attempt"));
+    const lastAttempt = this.env.kv.get(this.key("attempt:" + this.scope));
     return (
       this.supported &&
       (!lastAttempt || this.env.now() - Number(lastAttempt) >= DAY_MS)
@@ -73,7 +73,7 @@ export class WebDAVIndex {
   }
 
   private key(suffix: string): string {
-    return KEY + this.scope + ":" + suffix;
+    return KEY + suffix;
   }
 
   lookup(
@@ -93,13 +93,18 @@ export class WebDAVIndex {
     const shards = new Set([...keys].filter(Boolean).map(shardFor));
     const folders: Array<{ section: MusicSection; title: string }> = [];
     for (const section of MUSIC_SECTIONS) {
-      if (!this.env.kv.get(this.key(section + ":ready"))) continue;
+      if (this.env.kv.get(this.key(section + ":ready")) !== this.scope)
+        continue;
       for (const shard of shards) {
         const names = this.env.kv.get(this.key(section + ":" + shard));
         if (!names) continue;
-        for (const title of names.split("\n")) {
-          if (title && keys.has(indexedName(title)))
-            folders.push({ section, title });
+        let previous = "";
+        for (const row of names.split("\n")) {
+          if (!row) continue;
+          const title =
+            previous.slice(0, row.charCodeAt(0) - 32) + row.slice(1);
+          previous = title;
+          if (keys.has(indexedName(title))) folders.push({ section, title });
         }
       }
     }
@@ -114,7 +119,7 @@ export class WebDAVIndex {
     if (!this.due() || !this.env.cache || !this.env.http.fetchToCache) return;
     // Claim the daily attempt before opening either listing. Another playback
     // can fall through while the resolver job stages and indexes the response.
-    this.env.kv.put(this.key("attempt"), String(this.env.now()));
+    this.env.kv.put(this.key("attempt:" + this.scope), String(this.env.now()));
     for (const section of MUSIC_SECTIONS) {
       let blob: string | undefined;
       try {
@@ -164,6 +169,7 @@ export class WebDAVIndex {
     const cache = this.env.cache!;
     const prefix = this.key(section + ":");
     const shards = new Map<number, string[]>();
+    const previousTitles = new Map<number, string>();
     let pendingChars = 0;
     let count = 0;
     const flush = () => {
@@ -209,11 +215,20 @@ export class WebDAVIndex {
           const key = indexedName(title);
           if (!key) continue;
           const shard = shardFor(key);
+          // Adjacent versions of a release share most of their spelling.
+          const previous = previousTitles.get(shard) ?? "";
+          let shared = 0;
+          const limit = Math.min(title.length, previous.length, 90);
+          while (shared < limit && title[shared] === previous[shared]) shared++;
+          // Keep surrogate pairs intact when storing a suffix as UTF-8.
+          if (shared > 0 && /[\uD800-\uDBFF]/.test(title[shared - 1])) shared--;
+          const row = String.fromCharCode(32 + shared) + title.slice(shared);
+          previousTitles.set(shard, title);
           const titles = shards.get(shard);
-          if (titles) titles.push(title);
-          else shards.set(shard, [title]);
+          if (titles) titles.push(row);
+          else shards.set(shard, [row]);
           count++;
-          pendingChars += title.length + 1;
+          pendingChars += row.length + 1;
           if (pendingChars >= FLUSH_CHARS) flush();
         }
         tail = xml.slice(Math.max(consumed, xml.length - 8192));
@@ -222,7 +237,7 @@ export class WebDAVIndex {
         throw new Error("Incomplete WebDAV listing");
       }
       flush();
-      this.env.kv.put(prefix + "ready", String(count));
+      this.env.kv.put(prefix + "ready", this.scope);
     } catch (error) {
       this.clearSection(prefix);
       throw error;
