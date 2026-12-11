@@ -9,6 +9,7 @@ const READ_BYTES = 512 * 1024;
 const MAX_BYTES = 512 * 1024 * 1024;
 const FLUSH_CHARS = 2 * 1024 * 1024;
 const SHARD_COUNT = 256;
+const CLAIM_TTL_MS = 15_000;
 const KEY = "scene-ftp:index:v2:";
 const LIBRARY_KEY = "pk-ether-music-music";
 const BASE64 =
@@ -65,11 +66,57 @@ export class WebDAVIndex {
   }
 
   due(): boolean {
-    const lastAttempt = this.env.kv.get(this.key("attempt:" + this.scope));
-    return (
-      this.supported &&
-      (!lastAttempt || this.env.now() - Number(lastAttempt) >= DAY_MS)
+    return this.supported && this.needsAttempt() && this.claims().length === 0;
+  }
+
+  private needsAttempt(): boolean {
+    const lastAttempt = this.env.kv.get(this.key("attempt"));
+    return !lastAttempt || this.env.now() - Number(lastAttempt) >= DAY_MS;
+  }
+
+  private claims(): Array<{ key: string; ticket: number }> {
+    const now = this.env.now();
+    const claims: Array<{ key: string; ticket: number }> = [];
+    for (const key of this.env.kv.list(this.key("claim:"))) {
+      const raw = this.env.kv.get(key);
+      if (!raw) continue;
+      const [expires, ticket] = raw.split(":").map(Number);
+      if (expires > now) claims.push({ key, ticket });
+    }
+    return claims;
+  }
+
+  private claimAttempt(): boolean {
+    if (!this.needsAttempt()) return false;
+    const key = this.key(
+      "claim:" + this.env.now() + ":" + Math.random().toString(36).slice(2),
     );
+    const expires = this.env.now() + CLAIM_TTL_MS;
+    // KV has no compare-and-swap. A contender announces itself before
+    // assigning a ticket. Another contender yields while it is choosing
+    // (ticket 0) or when that contender has an earlier ticket.
+    this.env.kv.put(key, expires + ":0");
+    try {
+      const ticket =
+        1 + Math.max(0, ...this.claims().map((claim) => claim.ticket));
+      this.env.kv.put(key, expires + ":" + ticket);
+      const claims = this.claims();
+      if (
+        claims.some(
+          (claim) =>
+            claim.key !== key &&
+            (claim.ticket === 0 ||
+              claim.ticket < ticket ||
+              (claim.ticket === ticket && claim.key < key)),
+        )
+      )
+        return false;
+      if (this.env.now() >= expires || !this.needsAttempt()) return false;
+      this.env.kv.put(this.key("attempt"), String(this.env.now()));
+      return true;
+    } finally {
+      this.env.kv.delete(key);
+    }
   }
 
   private key(suffix: string): string {
@@ -116,10 +163,8 @@ export class WebDAVIndex {
     authorization: string,
     readName: (href: string, section: MusicSection) => string | null,
   ): void {
-    if (!this.due() || !this.env.cache || !this.env.http.fetchToCache) return;
-    // Claim the daily attempt before opening either listing. Another playback
-    // can fall through while the resolver job stages and indexes the response.
-    this.env.kv.put(this.key("attempt:" + this.scope), String(this.env.now()));
+    if (!this.env.cache || !this.env.http.fetchToCache || !this.claimAttempt())
+      return;
     for (const section of MUSIC_SECTIONS) {
       let blob: string | undefined;
       try {
