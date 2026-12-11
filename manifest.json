@@ -1,8 +1,8 @@
 {
   "id": "ether.music",
   "name": "Music",
-  "version": "0.4.4",
-  "description": "Curated music discovery, live catalogue search across artists, albums, tracks and video concerts, playback through your Ether indexers and debrid sources, and a Subsonic / OpenSubsonic server for Symfonium, Feishin, Amperfy, Substreamer and other Subsonic apps.",
+  "version": "0.4.5",
+  "description": "Discover music and concerts. Play from Qobuz, your indexers, or debrid services. Listen in Subsonic apps such as Symfonium, Feishin, Amperfy, and Substreamer.",
   "ether": {
     "protocol": 1,
     "kind": "content",

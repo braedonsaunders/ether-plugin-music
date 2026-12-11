@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.4.5
+
+- Liked songs includes favorites and tracks rated 8 or higher.
+- Subsonic album lists can turn pages without writing to storage.
+
 ## 0.4.1
 
 - The Qobuz connection test waits long enough to download the Qobuz web player, and says which step failed.

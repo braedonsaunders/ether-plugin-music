@@ -1,6 +1,6 @@
 # Music (`ether.music`)
 
-Ether content plugin for a full music library. It covers artists, albums and tracks, with Deezer and MusicBrainz metadata, cover art, charts, genres, eras and new releases. Concerts appear on artist pages. Playback is album-first through your own Usenet, torrent and debrid sources, with FLAC preferred, and lyrics where available.
+Ether content plugin for a full music library. It covers artists, albums and tracks, with Deezer and MusicBrainz metadata, cover art, charts, genres, eras and new releases. Concerts appear on artist pages. Play from Qobuz or your own Usenet, torrent, and debrid sources, with FLAC preferred and lyrics where available. Listen in Subsonic apps.
 
 Install it from **Plugins › Marketplace** in Ether.
 
