@@ -223,6 +223,10 @@ export function createHandler(env?: HostEnv, subsonicHost?: () => import("./subs
         return { status: 200, body: resolver.resolve(resolveReq, deadlineBudgetMs(req.headers, host.now())) };
       }
 
+      if (path === "/ether/action/scene-ftp-status") {
+        return { status: 200, body: { status: webdav.connectionStatus() ?? null } };
+      }
+
       if (path === "/ether/scene-ftp-index" || path === "/ether/action/scene-ftp-index") {
         if (path === "/ether/action/scene-ftp-index" && webdav.start()) webdav.requestIndex();
         return { status: 200, body: webdav.indexRequested() ? { job: WebDAVSource.indexJob } : {} };

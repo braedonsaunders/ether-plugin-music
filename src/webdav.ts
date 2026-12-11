@@ -148,7 +148,7 @@ export class WebDAVSource {
     this.index = new WebDAVIndex(env, cache, this.scope);
   }
 
-  start(budgetMs?: number): boolean {
+  start(budgetMs?: number, checkConnection = false): boolean {
     if (
       !this.enabled ||
       !this.share ||
@@ -157,7 +157,7 @@ export class WebDAVSource {
       this.feed.origin !== this.share.origin ||
       !this.username ||
       this.username.includes(":") ||
-      this.cache.get(this.scope + ":pause")
+      (!checkConnection && this.cache.get(this.scope + ":pause"))
     )
       return false;
     try {
@@ -170,6 +170,21 @@ export class WebDAVSource {
       return this.deadline > this.env.now();
     } catch {
       return false;
+    }
+  }
+
+  connectionStatus(): number | undefined {
+    if (!this.start(undefined, true) || !this.share) return;
+    try {
+      const response = this.env.http.fetch({
+        method: "PROPFIND",
+        url: this.share.origin + this.share.path,
+        headers: { Authorization: this.authorization, Depth: "0" },
+        timeoutMs: 1500,
+      });
+      return response.status;
+    } catch {
+      return;
     }
   }
 
