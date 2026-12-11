@@ -1,0 +1,8 @@
+{
+  "webdav_share": "WebDAV music share",
+  "webdav_address": "WebDAV share address",
+  "webdav_feed": "Music search feed address",
+  "webdav_username": "WebDAV username",
+  "webdav_password": "WebDAV password",
+  "webdav_connections": "Connections per track"
+}

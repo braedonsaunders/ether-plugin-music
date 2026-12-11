@@ -37,14 +37,16 @@
         "v3.sg.media-imdb.com",
         "www.qobuz.com",
         "play.qobuz.com",
-        "streaming-qobuz-std.akamaized.net"
+        "streaming-qobuz-std.akamaized.net",
+        "operator"
       ],
       "secrets": [
         "qobuzEmail",
         "qobuzPassword",
         "qobuzToken",
         "qobuzApp",
-        "qobuzSession"
+        "qobuzSession",
+        "webdavPassword"
       ]
     },
     "settings": {
@@ -171,6 +173,30 @@
           "kind": "secret",
           "title": "Qobuz sign-in token",
           "description": "Use this if you sign in with Google. At play.qobuz.com, open your browser’s Network tab and copy X-User-Auth-Token from a Qobuz request."
+        },
+        "webdavAddress": {
+          "type": "string",
+          "title": "$t:webdav_address"
+        },
+        "webdavFeed": {
+          "type": "string",
+          "title": "$t:webdav_feed"
+        },
+        "webdavUsername": {
+          "type": "string",
+          "title": "$t:webdav_username"
+        },
+        "webdavPassword": {
+          "type": "string",
+          "title": "$t:webdav_password",
+          "kind": "secret"
+        },
+        "webdavConnections": {
+          "type": "integer",
+          "title": "$t:webdav_connections",
+          "minimum": 1,
+          "maximum": 6,
+          "default": 2
         }
       }
     },
@@ -856,6 +882,9 @@
           "testRoute": "/ether/v1/setup/test-qobuz"
         }
       ]
+    },
+    "strings": {
+      "en": "i18n/en.json"
     }
   }
 }
