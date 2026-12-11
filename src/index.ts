@@ -228,7 +228,7 @@ export function createHandler(env?: HostEnv, subsonicHost?: () => import("./subs
       }
 
       if (path === "/ether/scene-ftp-index" || path === "/ether/action/scene-ftp-index") {
-        if (path === "/ether/action/scene-ftp-index" && webdav.start()) webdav.requestIndex();
+        if (path === "/ether/action/scene-ftp-index" && webdav.start(undefined, true)) webdav.requestIndex(true);
         return { status: 200, body: webdav.indexRequested() ? { job: WebDAVSource.indexJob } : {} };
       }
 

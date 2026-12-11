@@ -188,8 +188,8 @@ export class WebDAVSource {
     }
   }
 
-  requestIndex(): void {
-    this.index.request();
+  requestIndex(retry = false): void {
+    this.index.request(retry);
   }
 
   indexRequested(): boolean {

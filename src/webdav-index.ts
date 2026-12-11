@@ -76,16 +76,22 @@ export class WebDAVIndex {
     return Boolean(this.env.cache && this.env.http.fetchToCache);
   }
 
-  request(): void {
+  request(retry = false): void {
+    if (!this.supported) return;
+    const missingSection =
+      retry &&
+      MUSIC_SECTIONS.some(
+        (section) => this.snapshot(section)?.scope !== this.scope,
+      );
     if (
-      !this.supported ||
-      !this.needsAttempt() ||
+      (!this.needsAttempt() && !missingSection) ||
       this.env.kv.get(this.key("requested"))
     )
       return;
     // The scheduler checks demand. Play never awaits the indexing job, and
     // there is no listing request until somebody actually asks for a track.
     try {
+      if (missingSection) this.put(this.key("retry"), this.scope);
       this.env.kv.put(this.key("requested"), this.scope);
     } catch {
       // The ordinary audio sources can still answer this play.
@@ -102,7 +108,11 @@ export class WebDAVIndex {
 
   private needsAttempt(): boolean {
     const lastAttempt = this.env.kv.get(this.key("attempt"));
-    return !lastAttempt || this.env.now() - Number(lastAttempt) >= DAY_MS;
+    return (
+      !lastAttempt ||
+      this.env.now() - Number(lastAttempt) >= DAY_MS ||
+      this.env.kv.get(this.key("retry")) === this.scope
+    );
   }
 
   private claims(): Array<{ key: string; ticket: number }> {
@@ -144,6 +154,8 @@ export class WebDAVIndex {
         return false;
       if (this.env.now() >= expires || !this.needsAttempt()) return false;
       this.put(this.key("attempt"), String(this.env.now()));
+      if (this.env.kv.get(this.key("retry")) === this.scope)
+        this.env.kv.delete(this.key("retry"));
       return true;
     } finally {
       this.env.kv.delete(key);
