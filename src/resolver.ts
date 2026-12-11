@@ -1511,9 +1511,7 @@ export class AlbumResolver {
     const normal = !skipWebDAV && (!req.source || req.source === WebDAVSource.id);
     const duplicate = !skipDuplicate && (!req.source || req.source === WebDAVSource.duplicateId);
     if ((normal || duplicate) && item.level === "track" && this.webdav?.start(budgetMs)) {
-      if (this.webdav.indexDue()) {
-        return { sources: [], pending: true, retryInMs: 350, job: WebDAVSource.indexJob };
-      }
+      this.webdav.requestIndex();
       const sources = this.resolveWebDAV(item, this.webdav, normal, duplicate);
       if (sources.length) return { sources, ttlSec: 60 };
     }

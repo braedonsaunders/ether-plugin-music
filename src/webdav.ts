@@ -173,8 +173,8 @@ export class WebDAVSource {
     }
   }
 
-  indexDue(): boolean {
-    return this.index.due();
+  requestIndex(): void {
+    this.index.request();
   }
 
   buildIndex(): number {

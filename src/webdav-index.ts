@@ -10,7 +10,7 @@ const MAX_BYTES = 512 * 1024 * 1024;
 const FLUSH_CHARS = 2 * 1024 * 1024;
 const SHARD_COUNT = 256;
 const CLAIM_TTL_MS = 15_000;
-const KEY = "scene-ftp:index:v2:";
+const KEY = "scene-ftp:index:v3:";
 const LIBRARY_KEY = "pk-ether-music-music";
 const BASE64 =
   "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
@@ -55,6 +55,16 @@ function shardFor(key: string): number {
   return (hash >>> 0) % SHARD_COUNT;
 }
 
+interface Shard {
+  blob: string;
+  size: number;
+}
+
+interface Snapshot {
+  scope: string;
+  shards: Record<number, Shard>;
+}
+
 export class WebDAVIndex {
   constructor(
     private readonly env: HostEnv,
@@ -66,8 +76,20 @@ export class WebDAVIndex {
     return Boolean(this.env.cache && this.env.http.fetchToCache);
   }
 
-  due(): boolean {
-    return this.supported && this.needsAttempt() && this.claims().length === 0;
+  request(): void {
+    if (
+      !this.supported ||
+      !this.needsAttempt() ||
+      this.env.kv.get(this.key("requested"))
+    )
+      return;
+    // The scheduler checks demand. Play never awaits the indexing job, and
+    // there is no listing request until somebody actually asks for a track.
+    try {
+      this.put(this.key("requested"), this.scope);
+    } catch {
+      // The ordinary audio sources can still answer this play.
+    }
   }
 
   private needsAttempt(): boolean {
@@ -141,11 +163,18 @@ export class WebDAVIndex {
     const shards = new Set([...keys].filter(Boolean).map(shardFor));
     const folders: Array<{ section: MusicSection; title: string }> = [];
     for (const section of MUSIC_SECTIONS) {
-      if (this.env.kv.get(this.key(section + ":ready")) !== this.scope)
-        continue;
+      const snapshot = this.snapshot(section);
+      if (snapshot?.scope !== this.scope) continue;
       for (const shard of shards) {
-        const names = this.env.kv.get(this.key(section + ":" + shard));
-        if (!names) continue;
+        const file = snapshot.shards[shard];
+        if (!file) continue;
+        let names: string;
+        try {
+          names = this.readShard(file);
+        } catch {
+          // The media cache can evict a shard. Fall through to other search paths.
+          continue;
+        }
         let previous = "";
         for (const row of names.split("\n")) {
           if (!row) continue;
@@ -164,8 +193,14 @@ export class WebDAVIndex {
     authorization: string,
     readName: (href: string, section: MusicSection) => string | null,
   ): number {
-    if (!this.env.cache || !this.env.http.fetchToCache || !this.claimAttempt())
+    if (
+      !this.env.cache ||
+      !this.env.http.fetchToCache ||
+      this.env.kv.get(this.key("requested")) !== this.scope ||
+      !this.claimAttempt()
+    )
       return 0;
+    this.env.kv.delete(this.key("requested"));
     let completed = 0;
     for (const section of MUSIC_SECTIONS) {
       let blob: string | undefined;
@@ -233,25 +268,38 @@ export class WebDAVIndex {
     readName: (href: string, section: MusicSection) => string | null,
   ): void {
     const cache = this.env.cache!;
-    const prefix = this.key(section + ":");
+    const previousSnapshot = this.snapshot(section);
+    const next: Snapshot = { scope: this.scope, shards: {} };
+    const nonce =
+      this.env.now().toString(36) +
+      "-" +
+      Math.random().toString(36).slice(2, 8);
+    let revision = 0;
     const shards = new Map<number, string[]>();
     const previousTitles = new Map<number, string>();
     let pendingChars = 0;
     let count = 0;
     const flush = () => {
       for (const [shard, titles] of shards) {
-        const key = prefix + shard;
-        this.put(key, (this.env.kv.get(key) ?? "") + titles.join("\n") + "\n");
+        const previous = next.shards[shard];
+        const names =
+          (previous ? this.readShard(previous) : "") + titles.join("\n") + "\n";
+        const name = "scene-ftp-" + nonce + "-" + shard + "-" + revision;
+        const file = cache.put(LIBRARY_KEY, name, names);
+        next.shards[shard] = {
+          blob: file.blob,
+          size: new TextEncoder().encode(names).length,
+        };
+        if (previous && previous.blob !== file.blob)
+          this.deleteBlob(previous.blob);
       }
+      revision++;
       shards.clear();
       pendingChars = 0;
     };
     const decoder = new TextDecoder("utf-8", { fatal: true });
     const href = /<(?:[\w.-]+:)?href>([^<]*)<\/(?:[\w.-]+:)?href\s*>/gi;
     let tail = "";
-    // A whole replacement would double the on-disk names during refresh.
-    // Mark only this section unavailable until its replacement is complete.
-    this.clearSection(prefix);
     try {
       for (let offset = 0; offset < size;) {
         const length = Math.min(READ_BYTES, size - offset);
@@ -300,14 +348,51 @@ export class WebDAVIndex {
         throw new Error("Incomplete WebDAV listing");
       }
       flush();
-      this.put(prefix + "ready", this.scope);
+      this.put(this.key(section + ":snapshot"), JSON.stringify(next));
+      if (previousSnapshot) {
+        const retained = new Set(
+          Object.values(next.shards).map((file) => file.blob),
+        );
+        for (const file of Object.values(previousSnapshot.shards)) {
+          if (!retained.has(file.blob)) this.deleteBlob(file.blob);
+        }
+      }
       this.env.log(
         "info",
         "Scene-FTP indexed " + count + " releases in " + section + ".",
       );
     } catch (error) {
-      this.clearSection(prefix);
+      for (const file of Object.values(next.shards)) this.deleteBlob(file.blob);
       throw error;
+    }
+  }
+
+  private snapshot(section: MusicSection): Snapshot | undefined {
+    const raw = this.env.kv.get(this.key(section + ":snapshot"));
+    return raw ? (JSON.parse(raw) as Snapshot) : undefined;
+  }
+
+  private readShard(file: Shard): string {
+    const decoder = new TextDecoder("utf-8", { fatal: true });
+    let names = "";
+    for (let offset = 0; offset < file.size;) {
+      const length = Math.min(READ_BYTES, file.size - offset);
+      const chunk = this.env.cache!.read(file.blob, { offset, length });
+      if (chunk.size !== length)
+        throw new Error("Incomplete Scene-FTP index shard");
+      offset += length;
+      names += decoder.decode(decodeChunk(chunk.bodyBase64, chunk.size), {
+        stream: offset < file.size,
+      });
+    }
+    return names;
+  }
+
+  private deleteBlob(blob: string): void {
+    try {
+      this.env.cache!.delete(blob);
+    } catch {
+      /* The library cache can evict it later. */
     }
   }
 
@@ -325,10 +410,5 @@ export class WebDAVIndex {
           throw error;
       }
     }
-  }
-
-  private clearSection(prefix: string): void {
-    this.env.kv.delete(prefix + "ready");
-    for (const key of this.env.kv.list(prefix)) this.env.kv.delete(key);
   }
 }

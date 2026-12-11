@@ -256,6 +256,7 @@ export interface HostEnv {
     ) => { blob: string; size: number; status: number };
   };
   cache?: {
+    put: (libraryKey: string, name: string, text: string) => { blob: string };
     read: (ref: string, range: { offset: number; length: number }) => { bodyBase64: string; size: number };
     delete: (ref: string) => void;
   };
