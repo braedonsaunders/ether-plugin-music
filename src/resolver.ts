@@ -274,6 +274,14 @@ interface ListedCandidate {
   ref: string;
   files: ReleaseFile[];
   cached: boolean;
+  /**
+   * An album's match of those files, kept with them when the usenet_check was deferred: matching a big archive
+   * (39 tracks of a multi-volume RAR) can take most of a slice, and redoing it every slice leaves no room for
+   * the check (the deferral then repeats until the play times out).
+   */
+  match?: AlbumFileMatchResult;
+  /** Set on a listing kept from the slice that deferred its check: that check runs now, whatever time is left. */
+  resumed?: boolean;
 }
 
 interface ConcertResolveStage {
@@ -2828,13 +2836,15 @@ export class AlbumResolver {
     cand: SourceCandidate,
     stage: ResolveStage,
     allowUsenetCheck: boolean,
-    startMs: number
+    startMs: number,
+    resumed = false
   ): "available" | "dead" | "unknown" | "defer" {
     if (!allowUsenetCheck || stage.usenetCheckDisabled || !cand.nzbUrl) return "unknown";
     const used = stage.usenetChecksUsed || 0;
     if (used >= MAX_USENET_CHECKS_PER_ALBUM) return "unknown";
-    // Too late in this slice to fit inside Ether's 5 s deadline: check first thing next slice.
-    if (this.env.now() - startMs >= USENET_CHECK_START_CUTOFF_MS) return "defer";
+    // Too late in this slice to fit inside Ether's 5 s deadline: check first thing next slice. A check already
+    // deferred once is that first thing: deferring it again would never let it run.
+    if (!resumed && this.env.now() - startMs >= USENET_CHECK_START_CUTOFF_MS) return "defer";
 
     stage.usenetChecksUsed = used + 1;
     try {
@@ -2875,7 +2885,7 @@ export class AlbumResolver {
     const ref = candidateRefOf(cand);
     const kept = stage.listed;
     stage.listed = undefined;
-    if (kept && kept.ref === ref) return kept;
+    if (kept && kept.ref === ref) return { ...kept, resumed: true };
     let files: ReleaseFile[] = [];
     let cached = Boolean(cand.cached);
     try {
@@ -2903,7 +2913,7 @@ export class AlbumResolver {
 
   /** Keeps a candidate's listing and rewinds to it: its usenet_check runs first next slice. */
   private deferProbe(stage: { listed?: ListedCandidate; nextIdx: number }, listed: ListedCandidate): true {
-    stage.listed = listed;
+    stage.listed = { ref: listed.ref, files: listed.files, cached: listed.cached, match: listed.match };
     stage.nextIdx--;
     return true;
   }
@@ -2968,7 +2978,7 @@ export class AlbumResolver {
       return false;
     }
 
-    const match = matchAlbumReleaseFiles(album, cand.title || "", files, this.settings.qualityPreference, {
+    const match = listed.match ?? matchAlbumReleaseFiles(album, cand.title || "", files, this.settings.qualityPreference, {
       allowPartial: isPluginCandidate(cand),
     });
     const archiveFiles = files.filter((f) => isArchivePath(f.path));
@@ -2991,8 +3001,8 @@ export class AlbumResolver {
     if (match.matched) {
       let healthBonus = 0;
       if (isUsenet) {
-        const health = this.checkUsenetAvailability(album.id, cand, stage, allowUsenetCheck, startMs);
-        if (health === "defer") return this.deferProbe(stage, listed);
+        const health = this.checkUsenetAvailability(album.id, cand, stage, allowUsenetCheck, startMs, listed.resumed);
+        if (health === "defer") return this.deferProbe(stage, { ref: listed.ref, files, cached: isCached, match });
         if (health === "dead") {
           return false;
         }
@@ -3051,8 +3061,8 @@ export class AlbumResolver {
     ) {
       const qual = classifyReleaseQuality(cand.title || "", undefined, this.settings.qualityPreference);
       if (qual.points >= 0) {
-        const health = this.checkUsenetAvailability(album.id, cand, stage, allowUsenetCheck, startMs);
-        if (health === "defer") return this.deferProbe(stage, listed);
+        const health = this.checkUsenetAvailability(album.id, cand, stage, allowUsenetCheck, startMs, listed.resumed);
+        if (health === "defer") return this.deferProbe(stage, { ref: listed.ref, files, cached: isCached, match });
         if (health === "dead") {
           return false;
         }
@@ -3582,7 +3592,8 @@ export class AlbumResolver {
           cand,
           stage as unknown as ResolveStage,
           allowUsenetCheck,
-          startMs
+          startMs,
+          listed.resumed
         );
         if (health === "defer") return this.deferProbe(stage, listed);
         if (health === "dead") return false;
@@ -3626,7 +3637,8 @@ export class AlbumResolver {
         cand,
         stage as unknown as ResolveStage,
         allowUsenetCheck,
-        startMs
+        startMs,
+        listed.resumed
       );
       if (health === "defer") return this.deferProbe(stage, listed);
         if (health === "dead") return false;
