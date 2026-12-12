@@ -2603,6 +2603,74 @@ test("#781: a usenet_check that would not fit the 5 s /resolve deadline is defer
   assert.equal(slices, 2);
 });
 
+test("a matched multi-volume RAR whose matching eats the slice still gets its usenet_check", () => {
+  const album = sampleDiscoveryAlbum();
+  const rar: SourceCandidate = {
+    title: "Daft Punk - Discovery (2001) [FLAC]",
+    indexer: "NZBgeek",
+    nzbUrl: "https://api.nzbgeek.info/api?t=get&id=big-rar",
+    size: 430_000_000,
+  };
+  let clock = 1_760_000_000_000;
+  const cost: Record<string, number> = { indexer_search: 300, release_files: 500, usenet_check: 1500 };
+  const { env, calls } = makeFakeHost({
+    onResolve: (q) => {
+      clock += cost[q.kind] || 0;
+      if (q.kind === "indexer_search") return { candidates: [rar] };
+      if (q.kind === "release_files") {
+        return {
+          candidates: [{
+            ...q.candidate!,
+            files: [
+              {
+                index: 0,
+                path: "discovery.part01.rar",
+                size: 100_000_000,
+                members: album.tracks.map((t, idx) => ({ path: `${String(idx + 1).padStart(2, "0")} - ${t.title}.flac`, size: 30_000_000 })),
+              },
+              { index: 1, path: "discovery.part02.rar", size: 100_000_000 },
+            ],
+          }],
+        };
+      }
+      if (q.kind === "usenet_check") {
+        return { candidates: [{ ...rar, usenetCheck: { available: true, checked: 32, missing: 0, cached: false } }] };
+      }
+      return { candidates: [] };
+    },
+  });
+  env.now = () => clock;
+  // Matching a 39-track archive costs seconds in the plugin sandbox. The match is not timed by the fake host, so
+  // its cost is charged where it is reported: each time the archive is logged as matched, 2.5 s of the slice are gone.
+  env.log = (_level, msg) => {
+    if (msg.includes("matched=true")) clock += 2500;
+  };
+  const cache = new KVCache(env);
+  cache.set("album_v2:al-302127", album, 60_000);
+  const settings = {
+    qualityPreference: "flac_preferred" as const,
+    newznabCategories: "3000,3010,3040",
+    videoQualityPreference: "uhd_preferred" as const,
+    concertNewznabCategories: "2000,2040,2045,3020,5000",
+    curatedSize: "standard" as const,
+    enrichMusicBrainz: false,
+  };
+  const catalog = new MusicCatalog(env, cache, new DeezerClient(env, cache), new MusicBrainzClient(env, cache), settings);
+  const resolver = new AlbumResolver(env, cache, catalog, settings);
+
+  let res: ReturnType<typeof resolver.resolve> = { sources: [], pending: true };
+  let slices = 0;
+  while (res.pending && slices < 8) {
+    res = resolver.resolve({ item: trackItemFor(album, 0) });
+    slices++;
+  }
+  assert.equal(res.pending, undefined, `still pending after ${slices} slices`);
+  assert.equal(res.sources[0]?.release?.candidate?.nzbUrl, rar.nzbUrl);
+  assert.equal(calls.filter((q) => q.kind === "usenet_check").length, 1);
+  assert.equal(calls.filter((q) => q.kind === "release_files").length, 1);
+  assert.equal(slices, 2);
+});
+
 test("a song its album could not play is found on a single carrying the same recording (ISRC)", () => {
   const album = sampleDiscoveryAlbum();
   const single: SourceCandidate = {
