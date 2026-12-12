@@ -1,6 +1,6 @@
 # Changelog
 
-## 0.4.6
+## 0.4.7
 
 - Scene-FTP: play music from your Scene-FTP account first, with a daily name index
 
