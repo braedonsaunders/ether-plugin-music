@@ -3364,6 +3364,28 @@ test("a partial folder serves only the tracks it names exactly", () => {
   assert.deepEqual(Object.keys(single.tracks), ["tr-1"]);
 });
 
+test("a partial folder with files the album does not name serves the tracks it names exactly", () => {
+  const album = sampleDiscoveryAlbum();
+  // Four files, two of them the album's tracks by exact name, two of another edition's titles.
+  const files = [
+    { index: 0, path: "01 - One More Time.flac", size: 30_000_000 },
+    { index: 1, path: "02 - Aerodynamique.flac", size: 30_000_000 },
+    { index: 2, path: "03 - Digital Love.flac", size: 30_000_000 },
+    { index: 3, path: "04 - Harder Better Faster Stronger (Remix).flac", size: 30_000_000 },
+  ];
+  const partial = matchAlbumReleaseFiles(album, "Daft Punk - Discovery [FLAC]", files, "flac_preferred", { allowPartial: true });
+  assert.equal(partial.matched, true);
+  assert.equal(partial.partial, true);
+  // A requested track the folder lacks is not served from it, and no near miss stands in for it.
+  assert.deepEqual(Object.keys(partial.tracks).sort(), ["tr-1", "tr-3"]);
+  assert.equal(partial.tracks["tr-1"].file, "01 - One More Time.flac");
+  assert.equal(partial.tracks["tr-2"], undefined);
+  assert.equal(partial.tracks["tr-4"], undefined);
+  // Not when most of the folder is something else.
+  const mostlyOther = [files[0], ...[1, 2, 3].map((i) => ({ index: i, path: `0${i + 1} - Other Song ${i}.flac`, size: 30_000_000 }))];
+  assert.equal(matchAlbumReleaseFiles(album, "Daft Punk - Discovery [FLAC]", mostlyOther, "flac_preferred", { allowPartial: true }).matched, false);
+});
+
 test("partial source filenames preserve recording qualifiers and non-Latin letters", () => {
   const album = sampleDiscoveryAlbum();
   album.tracks = album.tracks.map((track, i) => ({

@@ -76,7 +76,7 @@ const MAX_USENET_PROBES = 5;
 const MAX_USENET_CHECKS_PER_ALBUM = 4;
 
 export function albumCacheKey(albumId: string): string {
-  return `alb_rel_v9:${albumId}`;
+  return `alb_rel_v10:${albumId}`;
 }
 
 function recordingPlanKey(isrc: string): string {
@@ -1009,7 +1009,10 @@ export function matchAlbumReleaseFiles(
   const partialEditionAllowed =
     (isExpandedCanonical || Boolean(opts?.allowPartial)) &&
     usedTracks.size >= minRequiredFiles &&
-    usedTracks.size >= Math.ceil(audioFiles.length * 0.8);
+    // A partial folder is judged by the names it matches exactly, so it may hold files the album
+    // does not name (other editions, bonus tracks) without losing the tracks it does name; an
+    // edition of the album still needs 80% of its own files to map.
+    usedTracks.size >= Math.ceil(audioFiles.length * (opts?.allowPartial ? 0.5 : 0.8));
 
   if (!fullCoverage && !partialEditionAllowed) {
     return emptyFail(`only mapped ${usedTracks.size}/${canonicalCount} tracks cleanly`);
