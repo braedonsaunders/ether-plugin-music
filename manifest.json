@@ -1,7 +1,7 @@
 {
   "id": "ether.music",
   "name": "Music",
-  "version": "0.4.7",
+  "version": "0.4.8",
   "description": "Curated music discovery, live catalogue search across artists, albums, tracks and video concerts, playback through Scene-FTP, your Ether indexers and debrid sources, and a Subsonic / OpenSubsonic server for Symfonium, Feishin, Amperfy, Substreamer and other Subsonic apps.",
   "ether": {
     "protocol": 1,
@@ -59,6 +59,39 @@
     "settings": {
       "type": "object",
       "properties": {
+        "playbackSources": {
+          "type": "array",
+          "kind": "orderedList",
+          "title": "$t:playback_sources",
+          "description": "$t:playback_sources_help",
+          "items": {
+            "type": "string",
+            "enum": [
+              "webdav",
+              "qobuz",
+              "releases"
+            ]
+          },
+          "default": [
+            "webdav",
+            "qobuz",
+            "releases"
+          ],
+          "options": [
+            {
+              "value": "webdav",
+              "label": "$t:scene_ftp_name"
+            },
+            {
+              "value": "qobuz",
+              "label": "$t:playback_source_qobuz"
+            },
+            {
+              "value": "releases",
+              "label": "$t:playback_source_releases"
+            }
+          ]
+        },
         "qualityPreference": {
           "type": "string",
           "title": "Audio quality preference",

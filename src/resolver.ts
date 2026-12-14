@@ -1,3 +1,4 @@
+import { DEFAULT_PLAYBACK_SOURCES } from "./types.ts";
 import type {
   CachedAlbumResolution,
   CachedConcertResolution,
@@ -1495,36 +1496,48 @@ export class AlbumResolver {
     const item = req.item;
     if (!item || !item.id) return { sources: [] };
 
+    const configured = this.settings.playbackSources ?? DEFAULT_PLAYBACK_SOURCES;
     if (item.level === "concert" || item.id.startsWith("co-")) {
-      return this.resolveConcert(req);
+      return configured.includes("releases") ? this.resolveConcert(req) : { sources: [] };
     }
 
-    const excluded = new Set(
-      (Array.isArray(req.client?.exclude) ? req.client!.exclude : []).map((s) => String(s))
-    );
+    const excluded = new Set((req.client?.exclude ?? []).map(String));
     const skipWebDAV = excluded.delete(WebDAVSource.id);
     const skipDuplicate = excluded.delete(WebDAVSource.duplicateId);
-    const refusals = hostRefusedIds(req);
-    if (skipWebDAV && refusals.has(WebDAVSource.id)) this.webdav?.noteRefusedPlayback();
-    if (skipDuplicate && refusals.has(WebDAVSource.duplicateId)) this.webdav?.noteRefusedPlayback();
-
-    const normal = !skipWebDAV && (!req.source || req.source === WebDAVSource.id);
-    const duplicate = !skipDuplicate && (!req.source || req.source === WebDAVSource.duplicateId);
-    if ((normal || duplicate) && item.level === "track" && this.webdav?.start(budgetMs)) {
-      this.webdav.requestIndex();
-      const sources = this.resolveWebDAV(item, this.webdav, normal, duplicate);
-      if (sources.length) return { sources, ttlSec: 60 };
-    }
     const skipQobuz = excluded.delete("qobuz");
-    if (!skipQobuz && item.level === "track" && (!req.source || req.source === "qobuz")) {
-      const source = this.qobuz?.resolve(item, this.settings.qobuzQuality ?? "best");
-      if (source) return { sources: [source] };
-    }
+    const hostRefused = hostRefusedIds(req);
+    if (skipWebDAV && hostRefused.has(WebDAVSource.id)) this.webdav?.noteRefusedPlayback();
+    if (skipDuplicate && hostRefused.has(WebDAVSource.duplicateId)) this.webdav?.noteRefusedPlayback();
 
+    const requestedDirect = req.source === WebDAVSource.id || req.source === WebDAVSource.duplicateId || req.source === "qobuz";
+    let empty: KindResolveResponse = { sources: [] };
+    for (const source of configured) {
+      if (source === "webdav") {
+        const normal = !skipWebDAV && (!req.source || req.source === WebDAVSource.id);
+        const duplicate = !skipDuplicate && (!req.source || req.source === WebDAVSource.duplicateId);
+        if ((normal || duplicate) && item.level === "track" && this.webdav?.start(budgetMs)) {
+          this.webdav.requestIndex();
+          const sources = this.resolveWebDAV(item, this.webdav, normal, duplicate);
+          if (sources.length) return { sources, ttlSec: 60 };
+        }
+      } else if (source === "qobuz") {
+        if (!skipQobuz && item.level === "track" && (!req.source || req.source === "qobuz")) {
+          const match = this.qobuz?.resolve(item, this.settings.qobuzQuality ?? "best");
+          if (match) return { sources: [match] };
+        }
+      } else if (!requestedDirect) {
+        const response = this.resolveTrackReleases(item, excluded, hostRefused);
+        if (response.pending || response.sources.length || req.source) return response;
+        empty = response;
+      }
+    }
+    return empty;
+  }
+
+  private resolveTrackReleases(item: KindResolveRequest["item"], excluded: Set<string>, hostRefused: Set<string>): KindResolveResponse {
     const hints = (item.hints || {}) as Record<string, unknown>;
     const albumId = String(item.parentId || hints.albumId || "");
     if (!albumId) return { sources: [] };
-    const hostRefused = hostRefusedIds(req);
 
     const cached = this.cachedAlbum(albumId);
     if (cached) {

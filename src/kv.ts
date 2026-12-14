@@ -1,3 +1,5 @@
+import { DEFAULT_PLAYBACK_SOURCES } from "./types.ts";
+import type { PlaybackSource } from "./types.ts";
 import type {
   HostEnv,
   PluginSettings,
@@ -150,8 +152,15 @@ export function readSettings(env: HostEnv, reqSettings?: Record<string, unknown>
   const concertCats =
     String(base?.concertNewznabCategories || "2000,2040,2045,3020,5000").trim() ||
     "2000,2040,2045,3020,5000";
+  const configuredSources = base?.playbackSources;
+  const playbackSources = Array.isArray(configuredSources)
+    ? [...new Set(configuredSources.filter((source): source is PlaybackSource =>
+      DEFAULT_PLAYBACK_SOURCES.some((known) => known === source)
+    ))]
+    : DEFAULT_PLAYBACK_SOURCES;
   const enrichMusicBrainz = base?.enrichMusicBrainz !== false;
   return {
+    playbackSources,
     qobuzQuality: base?.qobuzQuality === "cd" || base?.qobuzQuality === "mp3" ? base.qobuzQuality : "best",
     qualityPreference,
     newznabCategories: cats,

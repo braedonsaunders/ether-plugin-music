@@ -17,7 +17,7 @@ import { SUBSONIC_PREFIX, SubsonicAdapter, hostedSubsonicHost, setServerVersion 
 import { QobuzSource } from "./qobuz.ts";
 import { WebDAVSource } from "./webdav.ts";
 
-export const PLUGIN_VERSION = "0.4.7";
+export const PLUGIN_VERSION = "0.4.8";
 setServerVersion(PLUGIN_VERSION);
 
 function parseBody(req: EtherRequest): Record<string, any> {
@@ -198,7 +198,7 @@ export function createHandler(env?: HostEnv, subsonicHost?: () => import("./subs
         try {
           return { status: 200, body: catalog.expand(expandReq) };
         } catch (err) {
-          if (err instanceof Error && /discography unavailable/.test(err.message)) {
+          if (err instanceof Error && /catalogue unavailable/.test(err.message)) {
             // Not a complete answer: Ether keeps the expansion failed and tries again later.
             return { status: 503, body: { error: { code: "upstream_unavailable", message: err.message } } };
           }

@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.4.8
+
+- Choose which playback sources Music uses and the order it tries them.
+- Load opened music pages in smaller batches so slow catalogue responses do not stall the whole page.
+
 ## 0.4.7
 
 - Scene-FTP: play music from your Scene-FTP account first, with a daily name index
