@@ -251,7 +251,7 @@ export function createHandler(env?: HostEnv, subsonicHost?: () => import("./subs
 
       if (path === "/ether/action/scene-ftp-status" || path === "/ether/v1/setup/test-scene-ftp") {
         const feed = webdav.feedStatus();
-        if (feed) return { status: 200, body: { ok: false, status: 503, ...feed } };
+        if (feed) return { status: 200, body: { ok: false, ...feed } };
         const status = webdav.connectionStatus() ?? null;
         const ok = status === 200 || status === 207;
         return { status: 200, body: {

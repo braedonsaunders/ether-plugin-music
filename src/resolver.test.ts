@@ -11,6 +11,7 @@ import type {
 } from "./types.ts";
 import { KVCache, isHostFaultOrAbort } from "./kv.ts";
 import { WebDAVSource } from "./webdav.ts";
+import { md5 } from "./md5.ts";
 import { createHandler } from "./index.ts";
 import { DeezerClient } from "./deezer.ts";
 import { MusicBrainzClient } from "./musicbrainz.ts";
@@ -120,7 +121,7 @@ test("Scene-FTP retries once, backs off progressively, and keeps cached folders"
     requests++;
     return {
       status,
-      body: '<rss><item><path>/music/Daft_Punk-Discovery-CD-FLAC-2001-GRP/</path></item></rss>',
+      body: JSON.stringify({ r: [{ t: "d", n: "/media/MUSIC/LOSSLESS/Daft_Punk-Discovery-CD-FLAC-2001-GRP" }] }),
     };
   };
   const webdav = new WebDAVSource(env, cache, settings);
@@ -165,7 +166,7 @@ test("Scene-FTP retries once, backs off progressively, and keeps cached folders"
   assert.equal(recovered.feedLookupBackoff?.retryAt, now + 1_000);
 });
 
-test("Scene-FTP skips stale feed paths and plays only exact hrefs from the release listing", () => {
+test("Scene-FTP skips stale search paths and plays only exact hrefs from the release listing", () => {
   const settings = { webdavUsername: "fixture", playbackSources: ["webdav"] };
   const { env } = makeFakeHost({ settings });
   env.secret = { get: () => String(env.now()), set: () => {} };
@@ -179,12 +180,17 @@ test("Scene-FTP skips stale feed paths and plays only exact hrefs from the relea
   let available = true;
   const listed: string[] = [];
   env.http.fetch = (request) => {
-    if (request.url.startsWith(origin + "/api/rss/uploads?")) {
-      return { status: 200, body: `<rss>
-        <item><link>${origin}/?path=%2Fmedia%2FMUSIC%2FMP3%2FDaft+Punk-Discovery-MP3-2001-OLD-FTP</link></item>
-        <item><path>${live}</path></item>
-        <item><path>${root}</path></item>
-      </rss>` };
+    if (request.url.startsWith(origin + "/api/search?")) {
+      const query = new URL(request.url);
+      assert.equal(query.searchParams.get("q"), "daft punk discovery");
+      assert.equal(query.searchParams.get("scope"), "/media/MUSIC");
+      assert.equal(query.searchParams.get("pageSize"), "10");
+      assert.equal(request.headers?.Accept, "application/json");
+      return { status: 200, body: JSON.stringify({ r: [
+        { t: "d", n: decodeURIComponent(stale.slice("/webdav".length, -1)) },
+        { t: "f", n: decodeURIComponent(file.slice("/webdav".length)) },
+        { t: "d", n: root.slice("/webdav".length) },
+      ] }) };
     }
     assert.equal(request.method, "PROPFIND");
     assert.equal(request.headers?.Depth, "1");
@@ -214,6 +220,37 @@ test("Scene-FTP skips stale feed paths and plays only exact hrefs from the relea
   const missing = resolve();
   assert.deepEqual(missing.sources, []);
   assert.match(missing.reason ?? "", /could not find the release folder/);
+});
+
+test("Scene-FTP discovers old cached DAV folders during a search outage", () => {
+  const settings = { webdavUsername: "fixture", playbackSources: ["webdav"] };
+  const { env } = makeFakeHost({ settings });
+  env.secret = { get: () => String(env.now()), set: () => {} };
+  const album = sampleDiscoveryAlbum();
+  const cache = new KVCache(env);
+  const origin = "https://scene-ftp.com";
+  const folder = "/webdav/media/MUSIC/MP3/Daft%20Punk-Discovery-MP3-2001-GRP/";
+  const scope = "dav_v1:" + md5(JSON.stringify([
+    { origin, path: "/webdav/", query: "" },
+    { origin, path: "/api/rss/uploads", query: "" }, settings.webdavUsername,
+  ]));
+  cache.set(scope + ":folder:" + md5(folder), [
+    { index: 0, path: "old.mp3", size: 1_000_000, url: origin + folder + "old.mp3" },
+  ], 1);
+  cache.set(`album_v2:${album.id}`, album, 3_600_000);
+  const calls: string[] = [];
+  env.http.fetch = ({ url }) => {
+    calls.push(url);
+    if (url.startsWith(origin + "/api/search?")) return { status: 503, body: "" };
+    assert.equal(url, origin + folder);
+    return { status: 207, body: `<multistatus>${album.tracks.map((track) =>
+      `<response><href>${folder}${track.trackNumber}_${encodeURIComponent(track.title)}.mp3</href><getcontentlength>5000000</getcontentlength></response>`).join("")}</multistatus>` };
+  };
+  const result = createHandler(env)({
+    method: "POST", path: "/ether/v1/kinds/music/resolve", body: { item: trackItemFor(album, 0) },
+  }).body as { sources: Array<{ url: string }> };
+  assert.equal(result.sources[0]?.url, origin + folder + "1_One%20More%20Time.mp3");
+  assert.deepEqual(calls.slice(1), [origin + folder]);
 });
 
 function trackItemFor(album: CanonicalAlbum, trackIdx: number): KindItem {

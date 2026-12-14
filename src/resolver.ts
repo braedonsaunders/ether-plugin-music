@@ -1744,6 +1744,8 @@ export class AlbumResolver {
     if (fromFeed.length) return fromFeed;
     const indexed = matchFolders(webdav.indexedFolders(album));
     if (indexed.length) return indexed;
+    const legacy = matchFolders(webdav.legacyFolders(album));
+    if (legacy.length || webdav.feedLookupBackoff) return legacy;
     const searchBudget = webdav.searchBudgetMs();
     if (searchBudget < 300) return [];
     const query = indexerQueryText(`${album.artistName} ${album.title}`);

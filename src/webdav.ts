@@ -1,7 +1,7 @@
 import { SCENE_NAME, WebDAVIndex, type MusicSection } from "./webdav-index.ts";
 import { KVCache } from "./kv.ts";
 import { md5 } from "./md5.ts";
-import { normalizeText } from "./normalize.ts";
+import { coreReleaseTitle, indexerQueryText, normalizeText } from "./normalize.ts";
 import type {
   CanonicalAlbum,
   HostEnv,
@@ -12,10 +12,13 @@ import type {
 
 const SOURCE_ID = "scene-ftp";
 const SHARE_ADDRESS = "https://scene-ftp.com/webdav/";
-const SEARCH_FEED = "https://scene-ftp.com/api/rss/uploads";
+const SEARCH_ADDRESS = "https://scene-ftp.com/api/search";
+const LEGACY_FEED_ADDRESS = "https://scene-ftp.com/api/rss/uploads";
+const SEARCH_SCOPE = "/media/MUSIC";
 const FOLDER_TTL_MS = 60 * 60 * 1000;
 const SEARCH_TTL_MS = 10 * 60 * 1000;
-const SEARCH_LIMIT = 24;
+const SEARCH_LIMIT = 10;
+const LEGACY_FOLDER_READ_LIMIT = 32;
 const FEED_RETRY_MS = 1_000;
 const FEED_BACKOFF_MS = [30_000, 60_000, 120_000, 300_000];
 
@@ -23,6 +26,7 @@ interface FeedBackoff {
   // Stage -1 schedules the immediate retry in Ether's next resolve slice.
   stage: number;
   retryAt: number;
+  status?: number;
 }
 const REQUEST_BUDGET_MS = 1800;
 
@@ -128,10 +132,11 @@ export class WebDAVSource {
   static readonly id = SOURCE_ID;
   static readonly duplicateId = SOURCE_ID + "-ftp";
   private readonly share;
-  private readonly feed;
+  private readonly search;
   private readonly username;
   private readonly connections;
   private readonly scope;
+  private readonly legacyScope;
   private readonly enabled;
   private readonly index;
   private deadline = 0;
@@ -139,10 +144,10 @@ export class WebDAVSource {
   missingFolderUntil?: number;
 
   private get feedBackoffKey(): string {
-    return this.scope + ":feed-backoff";
+    return this.scope + ":search-backoff:v3";
   }
 
-  feedStatus(): { message: string; retryAt: number } | undefined {
+  feedStatus(): { message: string; retryAt: number; status?: number } | undefined {
     if (!this.enabled || !this.username) return;
     const state = this.cache.getStale<FeedBackoff>(this.feedBackoffKey);
     if (!state) return;
@@ -150,9 +155,11 @@ export class WebDAVSource {
     const time = new Date(retryAt);
     const hour = String(time.getHours()).padStart(2, "0");
     const minute = String(time.getMinutes()).padStart(2, "0");
+    const detail = state.status ? ` (the site answered ${state.status})` : "";
     return {
-      message: `Scene-FTP search unavailable (the site answered 503), retrying at ${hour}:${minute}`,
+      message: `Scene-FTP search unavailable${detail}, retrying at ${hour}:${minute}`,
       retryAt,
+      status: state.status,
     };
   }
   private authorization = "";
@@ -164,16 +171,22 @@ export class WebDAVSource {
   ) {
     this.enabled = settings["integration.scene-ftp.enabled"] !== false;
     this.share = address(SHARE_ADDRESS);
-    this.feed = address(SEARCH_FEED);
+    this.search = address(SEARCH_ADDRESS);
     this.username = String(settings.webdavUsername || "").trim();
     const connections = Number(settings.webdavConnections ?? 2);
     this.connections =
       Number.isInteger(connections) && connections >= 1 && connections <= 2
         ? connections
         : 2;
-    this.scope =
-      "dav_v1:" + md5(JSON.stringify([this.share, this.feed, this.username]));
-    this.index = new WebDAVIndex(env, this.scope);
+    // Preserve the cache namespaces used before and after the DAV href change.
+    const legacyFeed = address(LEGACY_FEED_ADDRESS);
+    const oldAddress = (value: ReturnType<typeof address>) => value &&
+      { origin: value.origin, path: value.path, query: value.query };
+    this.scope = "dav_v1:" + md5(JSON.stringify([this.share, legacyFeed, this.username]));
+    this.legacyScope = "dav_v1:" + md5(JSON.stringify([
+      oldAddress(this.share), oldAddress(legacyFeed), this.username,
+    ]));
+    this.index = new WebDAVIndex(env, this.legacyScope);
   }
 
   start(budgetMs?: number): boolean {
@@ -183,8 +196,8 @@ export class WebDAVSource {
       !this.enabled ||
       !this.share ||
       this.share.query ||
-      !this.feed ||
-      this.feed.origin !== this.share.origin ||
+      !this.search ||
+      this.search.origin !== this.share.origin ||
       !this.username ||
       this.username.includes(":") ||
       this.cache.get(this.scope + ":pause")
@@ -271,8 +284,8 @@ export class WebDAVSource {
   }
 
   folders(album: CanonicalAlbum): Folder[] {
-    if (!this.feed || !this.share) return [];
-    const key = this.scope + ":search:v2:" + album.id;
+    if (!this.search || !this.share) return [];
+    const key = this.scope + ":search:v3:" + album.id;
     const cached = this.cache.get<Folder[]>(key);
     if (cached) return cached;
 
@@ -281,70 +294,91 @@ export class WebDAVSource {
       this.feedLookupBackoff = backoff;
       return [];
     }
-    const terms = [album.artistName, album.title]
-      .map((part) => normalizeText(part) || part.trim())
-      .filter(Boolean)
-      .join(" ");
-    if (!terms) return [];
-    const query =
-      "?limit=" + SEARCH_LIMIT + "&filter=" + encodeURIComponent(terms);
-    if (this.deadline - this.env.now() < 100) return [];
-    const response = this.request({ url: this.feed.origin + this.feed.path + query });
-    const xml = response?.body;
-    if (response?.status !== 200 || !xml || !/<(?:[\w.-]+:)?rss\b/i.test(xml)) {
-      if (response) this.noteAccessFailure(response.status);
-      if (response?.status === 503 || backoff) {
-        const stage = backoff
-          ? Math.min(backoff.stage + 1, FEED_BACKOFF_MS.length - 1)
-          : -1;
-        const delay = stage < 0 ? FEED_RETRY_MS : FEED_BACKOFF_MS[stage];
-        const state = { stage, retryAt: this.env.now() + delay };
-        this.cache.set(this.feedBackoffKey, state, delay);
-        this.feedLookupBackoff = state;
-      }
+    const artist = indexerQueryText(album.artistName).toLowerCase();
+    const title = indexerQueryText(coreReleaseTitle(album.title).replace(/\(\d{4} mix\)\s*$/i, "")).toLowerCase();
+    const artistWords = new Set(artist.split(" "));
+    const terms = [...new Set([
+      ...artistWords,
+      ...title.split(" ").filter((word) => !/^(?:a|an|at|of|the)$/.test(word)),
+    ])].filter(Boolean).join(" ") || album.title.trim();
+    if (!terms || this.deadline - this.env.now() < 100) return [];
+    const query = encodeURIComponent(terms).replace(/%20/g, "+");
+    const response = this.request({
+      url: this.search.origin + this.search.path + `?q=${query}&page=1&pageSize=${SEARCH_LIMIT}` +
+        `&sortorder=modified&sorttype=desc&scope=${encodeURIComponent(SEARCH_SCOPE)}`,
+      headers: { Accept: "application/json" },
+    });
+    let rows: unknown;
+    if (response?.status === 200) {
+      try {
+        rows = JSON.parse(response.body)?.r;
+      } catch { /* The search endpoint did not return usable JSON. */ }
+    }
+    if (!Array.isArray(rows)) {
+      const status = response?.status === 200 ? undefined : response?.status;
+      const stage = backoff
+        ? Math.min(backoff.stage + 1, FEED_BACKOFF_MS.length - 1)
+        : status === 503 ? -1 : 0;
+      const delay = stage < 0 ? FEED_RETRY_MS : FEED_BACKOFF_MS[stage];
+      const state = { stage, retryAt: this.env.now() + delay, status };
+      this.cache.set(this.feedBackoffKey, state, delay);
+      this.feedLookupBackoff = state;
       return [];
     }
     if (backoff) this.cache.delete(this.feedBackoffKey);
 
     const folders = new Map<string, Folder>();
-    for (const item of elements(xml, "item").slice(0, SEARCH_LIMIT)) {
-      const link = value(item, "link") || value(item, "guid");
-      for (const path of [this.feedFolderPath(link), this.feedFolderPath(value(item, "path"))]) {
-        if (!path) continue;
-        const canonical = safePath(path)!;
-        const title = this.releaseFolderTitle(path);
-        if (!title || folders.has(canonical)) continue;
-        folders.set(canonical, { path, title });
-      }
+    for (const row of rows.slice(0, SEARCH_LIMIT)) {
+      if (!row || typeof row.n !== "string") continue;
+      const path = row.t === "d" ? row.n : row.n.slice(0, row.n.lastIndexOf("/"));
+      // Search returns decoded web UI paths, including literal plus signs.
+      if (!path.startsWith(SEARCH_SCOPE + "/")) continue;
+      const wire = this.share.path + path.slice(1).split("/").map(encodeURIComponent).join("/").replace(/\/?$/, "/");
+      const title = this.releaseFolderTitle(wire);
+      if (title) folders.set(wire, { path: wire, title });
     }
     const result = [...folders.values()];
     this.cache.set(key, result, SEARCH_TTL_MS);
     return result;
   }
 
-  private feedFolderPath(raw: string): string | undefined {
-    const root = this.share!.path;
-    const parsed = address(raw);
-    if (parsed && parsed.origin !== this.share!.origin) return;
-    const query = parsed?.query || (raw.startsWith("?") ? raw : "");
-    const uiPath = /[?&]path=([^&]+)/.exec(query)?.[1];
-    let path = parsed?.wirePath ?? raw;
-    if (uiPath) {
-      try {
-        // Only the web UI's form query treats a plus sign as a space.
-        path = decodeURIComponent(uiPath.replace(/\+/g, " "));
-        path = path.split("/").map(encodeURIComponent).join("/");
-      } catch {
-        return;
+  legacyFolders(album: CanonicalAlbum): Folder[] {
+    if (!this.share) return [];
+    const folders = new Map<string, Folder>();
+    const add = (path: string) => {
+      const canonical = safePath(path);
+      const title = this.releaseFolderTitle(path);
+      if (canonical && title) folders.set(canonical, { path, title });
+    };
+    for (const scope of [this.legacyScope, this.scope]) {
+      for (const suffix of [":search:", ":search:v2:"]) {
+        const entries = this.cache.getStale<Folder[]>(scope + suffix + album.id);
+        for (const folder of entries ?? []) add(folder.path);
       }
-    } else if (query || /[?#]/.test(path)) {
-      return;
     }
-    const canonical = safePath(path);
-    if (!canonical) return;
-    const wirePath = /\s/.test(path) ? canonical : path;
-    return (canonical.startsWith(root) ? wirePath : root + wirePath.slice(1))
-      .replace(/\/?$/, "/");
+    // Older plugins keyed DAV listings by a path hash. Use their href parents
+    // as discovery hints only, since the old code rewrote the listed hrefs.
+    const artist = normalizeText(album.artistName);
+    const title = normalizeText(coreReleaseTitle(album.title));
+    if (!artist || !title) return [...folders.values()];
+    const words = title.split(" ").filter((word) => !/^(?:a|an|at|of|the)$/.test(word));
+    if (!words.length) return [...folders.values()];
+    const prefix = this.legacyScope + ":folder:";
+    const keys = this.env.kv.list(prefix).slice(0, LEGACY_FOLDER_READ_LIMIT);
+    for (const key of keys) {
+      if (this.deadline - this.env.now() < 400) break;
+      const files = this.cache.getStale<AudioFile[]>(key);
+      const url = files?.[0]?.url;
+      if (typeof url !== "string") continue;
+      const parsed = address(url);
+      if (parsed?.origin !== this.share.origin) continue;
+      const path = parsed.wirePath.slice(0, parsed.wirePath.lastIndexOf("/") + 1);
+      const name = this.releaseFolderTitle(path);
+      if (!name) continue;
+      const normalized = normalizeText(name);
+      if (normalized.includes(artist) && words.every((word) => normalized.includes(word))) add(path);
+    }
+    return [...folders.values()];
   }
 
   private releaseFolderTitle(path: string): string | undefined {
