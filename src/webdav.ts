@@ -77,17 +77,18 @@ function value(xml: string, name: string): string {
 }
 
 // Hosted JavaScript has no browser URL API. Only accept HTTPS addresses with
-// explicit hosts and paths, then rebuild paths from validated components.
+// explicit hosts and paths. Keep the wire spelling separate from validation.
 function address(raw: string) {
   const parts =
     /^(https:\/\/[a-z\d.-]+(?::\d{1,5})?)(\/[^?#\s]*)?(\?[^#\s]*)?$/i.exec(
       raw.trim(),
     );
   if (!parts) return null;
-  const path = safePath(parts[2] || "/");
+  const wirePath = parts[2] || "/";
+  const path = safePath(wirePath);
   return path === null
     ? null
-    : { origin: parts[1].toLowerCase(), path, query: parts[3] || "" };
+    : { origin: parts[1].toLowerCase(), path, wirePath, query: parts[3] || "" };
 }
 
 function safePath(path: string): string | null {
@@ -126,7 +127,6 @@ function basicAuth(user: string, password: string): string {
 export class WebDAVSource {
   static readonly id = SOURCE_ID;
   static readonly duplicateId = SOURCE_ID + "-ftp";
-  static readonly indexJob = "/ether/job/scene-ftp-index";
   private readonly share;
   private readonly feed;
   private readonly username;
@@ -136,6 +136,7 @@ export class WebDAVSource {
   private readonly index;
   private deadline = 0;
   feedLookupBackoff?: FeedBackoff;
+  missingFolderUntil?: number;
 
   private get feedBackoffKey(): string {
     return this.scope + ":feed-backoff";
@@ -172,11 +173,12 @@ export class WebDAVSource {
         : 2;
     this.scope =
       "dav_v1:" + md5(JSON.stringify([this.share, this.feed, this.username]));
-    this.index = new WebDAVIndex(env, cache, this.scope);
+    this.index = new WebDAVIndex(env, this.scope);
   }
 
-  start(budgetMs?: number, checkConnection = false): boolean {
+  start(budgetMs?: number): boolean {
     this.feedLookupBackoff = undefined;
+    this.missingFolderUntil = undefined;
     if (
       !this.enabled ||
       !this.share ||
@@ -185,7 +187,7 @@ export class WebDAVSource {
       this.feed.origin !== this.share.origin ||
       !this.username ||
       this.username.includes(":") ||
-      (!checkConnection && this.cache.get(this.scope + ":pause"))
+      this.cache.get(this.scope + ":pause")
     )
       return false;
     try {
@@ -202,50 +204,8 @@ export class WebDAVSource {
   }
 
   connectionStatus(): number | undefined {
-    if (!this.start(undefined, true) || !this.share) return;
-    try {
-      const response = this.env.http.fetch({
-        method: "PROPFIND",
-        url: this.share.origin + this.share.path,
-        headers: { Authorization: this.authorization, Depth: "0" },
-        timeoutMs: 1500,
-      });
-      return response.status;
-    } catch {
-      return;
-    }
-  }
-
-  requestIndex(retry = false): void {
-    this.index.request(retry);
-  }
-
-  indexRequested(): boolean {
-    return this.index.requested();
-  }
-
-  buildIndex(): number | undefined {
-    if (!this.start() || !this.share) return;
-    const share = this.share;
-    return this.index.build(
-      share.origin + share.path,
-      this.authorization,
-      (href, section) => {
-        const link = decodeXML(href);
-        const parsed = address(link);
-        const path = parsed
-          ? parsed.origin === share.origin && !parsed.query
-            ? parsed.path
-            : null
-          : safePath(link);
-        const prefix = share.path + "media/MUSIC/" + section + "/";
-        if (!path?.startsWith(prefix)) return null;
-        const basename = path.slice(prefix.length).replace(/\/$/, "");
-        return basename && !basename.includes("/")
-          ? decodeURIComponent(basename)
-          : null;
-      },
-    );
+    if (!this.enabled || !this.username) return;
+    return this.cache.get<number>(this.scope + ":listing-status") ?? undefined;
   }
 
   indexedFolders(album: CanonicalAlbum): Folder[] {
@@ -296,14 +256,6 @@ export class WebDAVSource {
     }
   }
 
-  private fetch(req: HttpFetchRequest, expected: number): string | undefined {
-    const response = this.request(req);
-    if (!response) return;
-    if (response.status === expected) return response.body;
-    if (response.status === 404) return "";
-    this.noteAccessFailure(response.status);
-  }
-
   private noteAccessFailure(status: number): void {
     if ([402, 403, 429].includes(status)) {
       this.pause(
@@ -320,7 +272,7 @@ export class WebDAVSource {
 
   folders(album: CanonicalAlbum): Folder[] {
     if (!this.feed || !this.share) return [];
-    const key = this.scope + ":search:" + album.id;
+    const key = this.scope + ":search:v2:" + album.id;
     const cached = this.cache.get<Folder[]>(key);
     if (cached) return cached;
 
@@ -355,34 +307,51 @@ export class WebDAVSource {
     if (backoff) this.cache.delete(this.feedBackoffKey);
 
     const folders = new Map<string, Folder>();
-    const root = this.share.path.replace(/\/?$/, "/");
     for (const item of elements(xml, "item").slice(0, SEARCH_LIMIT)) {
-      const pathField = value(item, "path");
       const link = value(item, "link") || value(item, "guid");
-      const parsed = address(link);
-      const candidatePath = pathField.startsWith("/")
-        ? safePath(pathField)
-        : null;
-      const path = candidatePath
-        ? candidatePath.startsWith(root)
-          ? candidatePath
-          : root + candidatePath.slice(1)
-        : parsed && parsed.origin === this.share.origin && !parsed.query
-          ? parsed.path
-          : safePath(link);
-      if (!path || !path.startsWith(root)) continue;
-      const directory = path.replace(/\/?$/, "/");
-      if (directory === root) continue;
-      const title = decodeURIComponent(
-        directory.slice(0, -1).split("/").pop() || "",
-      );
-      // Require a release folder instead of listing arbitrary feed targets.
-      if (!SCENE_NAME.test(title)) continue;
-      folders.set(directory, { path: directory, title });
+      for (const path of [this.feedFolderPath(link), this.feedFolderPath(value(item, "path"))]) {
+        if (!path) continue;
+        const canonical = safePath(path)!;
+        const title = this.releaseFolderTitle(path);
+        if (!title || folders.has(canonical)) continue;
+        folders.set(canonical, { path, title });
+      }
     }
     const result = [...folders.values()];
     this.cache.set(key, result, SEARCH_TTL_MS);
     return result;
+  }
+
+  private feedFolderPath(raw: string): string | undefined {
+    const root = this.share!.path;
+    const parsed = address(raw);
+    if (parsed && parsed.origin !== this.share!.origin) return;
+    const query = parsed?.query || (raw.startsWith("?") ? raw : "");
+    const uiPath = /[?&]path=([^&]+)/.exec(query)?.[1];
+    let path = parsed?.wirePath ?? raw;
+    if (uiPath) {
+      try {
+        // Only the web UI's form query treats a plus sign as a space.
+        path = decodeURIComponent(uiPath.replace(/\+/g, " "));
+        path = path.split("/").map(encodeURIComponent).join("/");
+      } catch {
+        return;
+      }
+    } else if (query || /[?#]/.test(path)) {
+      return;
+    }
+    const canonical = safePath(path);
+    if (!canonical) return;
+    const wirePath = /\s/.test(path) ? canonical : path;
+    return (canonical.startsWith(root) ? wirePath : root + wirePath.slice(1))
+      .replace(/\/?$/, "/");
+  }
+
+  private releaseFolderTitle(path: string): string | undefined {
+    const canonical = safePath(path);
+    if (!canonical?.startsWith(this.share!.path) || !canonical.endsWith("/")) return;
+    const title = decodeURIComponent(canonical.slice(0, -1).split("/").pop() || "");
+    return SCENE_NAME.test(title) ? title : undefined;
   }
 
   searchBudgetMs(): number {
@@ -408,58 +377,68 @@ export class WebDAVSource {
   }
 
   files(folder: Folder): AudioFile[] {
-    if (!this.share) return [];
-    const key = this.scope + ":folder:" + md5(folder.path);
-    const cached = this.cache.get<AudioFile[]>(key);
-    if (cached) return cached;
-    const xml = this.fetch(
-      {
-        method: "PROPFIND",
-        url: this.share.origin + folder.path,
-        headers: {
-          Depth: "1",
-          "Content-Type": "application/xml; charset=utf-8",
-        },
-        body: '<propfind xmlns="DAV:"><prop><resourcetype/><getcontentlength/></prop></propfind>',
+    if (!this.share || !this.releaseFolderTitle(folder.path) || /[?#\s]/.test(folder.path)) return [];
+    const canonicalFolder = safePath(folder.path)!;
+    const key = this.scope + ":folder:v2:" + md5(canonicalFolder);
+    const cached = this.cache.get<{ files: AudioFile[]; missingUntil?: number }>(key);
+    if (cached) {
+      if (cached.missingUntil) this.noteMissingFolder(cached.missingUntil);
+      return cached.files;
+    }
+    const response = this.request({
+      method: "PROPFIND",
+      url: this.share.origin + folder.path,
+      headers: {
+        Depth: "1",
+        "Content-Type": "application/xml; charset=utf-8",
       },
-      207,
-    );
-    if (xml === undefined) return [];
-    if (!xml) {
-      this.cache.set(key, [], SEARCH_TTL_MS);
+      body: '<propfind xmlns="DAV:"><prop><resourcetype/><getcontentlength/></prop></propfind>',
+    });
+    if (!response) return [];
+    if (response.status === 404) {
+      const missingUntil = this.env.now() + SEARCH_TTL_MS;
+      this.noteMissingFolder(missingUntil);
+      this.cache.set(key, { missingUntil, files: [] }, SEARCH_TTL_MS);
       return [];
     }
+    if (![200, 207].includes(response.status)) {
+      this.noteAccessFailure(response.status);
+      return [];
+    }
+    if (!/<(?:[\w.-]+:)?multistatus\b/i.test(response.body)) return [];
 
     const files: AudioFile[] = [];
     const seen = new Set<string>();
-    for (const entry of elements(xml, "response")) {
+    for (const entry of elements(response.body, "response")) {
       const href = value(entry, "href");
-      const parsed = address(href);
-      const path = parsed
-        ? parsed.origin === this.share.origin && !parsed.query
-          ? parsed.path
-          : null
-        : safePath(href);
-      if (!path?.startsWith(folder.path)) continue;
-      const relative = path.slice(folder.path.length);
-      if (
-        relative.includes("/") ||
-        !/\.(flac|mp3)$/i.test(relative) ||
-        seen.has(relative)
-      )
-        continue;
-      const size = Number(value(entry, "getcontentlength"));
+      if (!href || /[\s#]/.test(href)) continue;
+      const absolute = /^https:\/\//i.test(href);
+      if (!absolute && /^(?:[a-z][a-z\d+.-]*:|\/\/)/i.test(href)) continue;
+      const url = absolute ? href : this.share.origin + (href.startsWith("/") ? href : folder.path + href);
+      const parsed = address(url);
+      if (parsed?.origin !== this.share.origin || !parsed.path.startsWith(canonicalFolder)) continue;
+      const relative = parsed.path.slice(canonicalFolder.length);
+      if (relative.includes("/") || !/\.(flac|mp3)$/i.test(relative) || seen.has(relative)) continue;
+      const propstats = elements(entry, "propstat");
+      const properties = propstats.find((part) => /\s200(?:\s|$)/.test(value(part, "status")));
+      if ((propstats.length && !properties) || /<(?:[\w.-]+:)?collection\b/i.test(properties ?? entry)) continue;
+      const size = Number(value(properties ?? entry, "getcontentlength"));
       if (!Number.isSafeInteger(size) || size <= 0) continue;
       seen.add(relative);
       files.push({
         index: files.length,
         path: decodeURIComponent(relative),
         size,
-        url: this.share.origin + path,
+        url,
       });
     }
-    this.cache.set(key, files, FOLDER_TTL_MS);
+    this.cache.set(key, { files }, FOLDER_TTL_MS);
+    this.cache.set(this.scope + ":listing-status", response.status, FOLDER_TTL_MS);
     return files;
+  }
+
+  private noteMissingFolder(until: number): void {
+    this.missingFolderUntil = Math.min(this.missingFolderUntil ?? until, until);
   }
 
   source(

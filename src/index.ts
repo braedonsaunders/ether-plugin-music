@@ -253,22 +253,12 @@ export function createHandler(env?: HostEnv, subsonicHost?: () => import("./subs
         const feed = webdav.feedStatus();
         if (feed) return { status: 200, body: { ok: false, status: 503, ...feed } };
         const status = webdav.connectionStatus() ?? null;
-        const ok = status === 207;
+        const ok = status === 200 || status === 207;
         return { status: 200, body: {
           ok,
           status,
-          message: ok ? "Connected to Scene-FTP" : "Could not connect to Scene-FTP. Check its sign-in and try again.",
+          message: ok ? "Connected to Scene-FTP" : "Play a track to check your Scene-FTP connection.",
         } };
-      }
-
-      if (path === "/ether/scene-ftp-index" || path === "/ether/action/scene-ftp-index") {
-        if (path === "/ether/action/scene-ftp-index" && webdav.start(undefined, true)) webdav.requestIndex(true);
-        return { status: 200, body: webdav.indexRequested() ? { job: WebDAVSource.indexJob } : {} };
-      }
-
-      if (path === WebDAVSource.indexJob) {
-        const indexed = webdav.buildIndex();
-        return { status: indexed === 0 ? 503 : 200, body: { sectionsIndexed: indexed } };
       }
 
       // 7. Async album resolution job (deduplicated by Ether resolver pool)

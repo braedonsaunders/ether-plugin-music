@@ -1570,9 +1570,10 @@ export class AlbumResolver {
         : configured;
     let empty: KindResolveResponse = { sources: [] };
     let sceneRetryAt: number | undefined;
-    const sceneSkipReason = "Scene-FTP was skipped because its search is temporarily unavailable.";
+    let sceneSkipReason: string | undefined;
     const withSceneSkip = (response: KindResolveResponse): KindResolveResponse => {
-      if (sceneRetryAt === undefined) return response;
+      if (!sceneSkipReason) return response;
+      if (sceneRetryAt === undefined) return { ...response, reason: sceneSkipReason };
       const ttlSec = Math.max(1, Math.ceil((sceneRetryAt - this.env.now()) / 1000));
       return {
         ...response,
@@ -1585,17 +1586,19 @@ export class AlbumResolver {
         const normal = !skipWebDAV && (!req.source || req.source === WebDAVSource.id);
         const duplicate = !skipDuplicate && (!req.source || req.source === WebDAVSource.duplicateId);
         if ((normal || duplicate) && item.level === "track" && this.webdav?.start(budgetMs)) {
-          this.webdav.requestIndex();
           const sources = this.resolveWebDAV(item, this.webdav, normal, duplicate);
           if (sources.length) return { sources, ttlSec: 60 };
           const backoff = this.webdav.feedLookupBackoff;
-          if (backoff?.stage === -1) {
+          const missingUntil = this.webdav.missingFolderUntil;
+          if (backoff?.stage === -1 && !missingUntil) {
             return { pending: true, retryInMs: Math.max(1, backoff.retryAt - this.env.now()), sources: [] };
           }
-          if (backoff) {
-            sceneRetryAt = backoff.retryAt;
-            this.env.log("info", sceneSkipReason, item.id);
-          }
+          sceneRetryAt = backoff?.retryAt;
+          if (missingUntil) sceneRetryAt = Math.min(sceneRetryAt ?? missingUntil, missingUntil);
+          sceneSkipReason = missingUntil
+            ? "Scene-FTP was skipped because it could not find the release folder."
+            : backoff ? "Scene-FTP was skipped because its search is temporarily unavailable." : undefined;
+          if (sceneSkipReason) this.env.log("info", sceneSkipReason, item.id);
         }
       } else if (source === "qobuz") {
         if (!skipQobuz && item.level === "track" &&
@@ -1737,10 +1740,10 @@ export class AlbumResolver {
         .map((match) => match.source);
     };
 
-    const indexed = matchFolders(webdav.indexedFolders(album));
-    if (indexed.length) return indexed;
     const fromFeed = matchFolders(webdav.folders(album));
     if (fromFeed.length) return fromFeed;
+    const indexed = matchFolders(webdav.indexedFolders(album));
+    if (indexed.length) return indexed;
     const searchBudget = webdav.searchBudgetMs();
     if (searchBudget < 300) return [];
     const query = indexerQueryText(`${album.artistName} ${album.title}`);

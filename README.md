@@ -8,7 +8,7 @@ Install it from **Plugins › Marketplace** in Ether.
 
 In **Integrations › Scene-FTP**, enter your **Username** and **Password**. **Connections** defaults to 2, the free account limit.
 
-The first track request queues a Scene-FTP music list update. Music builds it in the background and refreshes it at most once a day when there has been another request. While the list is building, Music can still use release names from your audio indexers. If it can't find or open a matching file, playback uses your other sources.
+Music searches for candidate releases and checks each matching folder individually. It uses only files listed by Scene-FTP for that folder. If it cannot find a matching file, playback uses your other sources.
 
 ## Qobuz
 

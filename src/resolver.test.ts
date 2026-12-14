@@ -165,6 +165,57 @@ test("Scene-FTP retries once, backs off progressively, and keeps cached folders"
   assert.equal(recovered.feedLookupBackoff?.retryAt, now + 1_000);
 });
 
+test("Scene-FTP skips stale feed paths and plays only exact hrefs from the release listing", () => {
+  const settings = { webdavUsername: "fixture", playbackSources: ["webdav"] };
+  const { env } = makeFakeHost({ settings });
+  env.secret = { get: () => String(env.now()), set: () => {} };
+  const album = sampleDiscoveryAlbum();
+  const origin = "https://scene-ftp.com";
+  album.tracks[0].title = "One More Time (Mix)";
+  const root = "/webdav/media/MUSIC/MP3/";
+  const stale = root + "Daft%20Punk-Discovery-MP3-2001-OLD-FTP/";
+  const live = root + "Daft%20Punk-Discovery-MP3-2001-YES-FTP/";
+  const file = live + "01_One%20More%20Time%20%28Mix%29.mp3";
+  let available = true;
+  const listed: string[] = [];
+  env.http.fetch = (request) => {
+    if (request.url.startsWith(origin + "/api/rss/uploads?")) {
+      return { status: 200, body: `<rss>
+        <item><link>${origin}/?path=%2Fmedia%2FMUSIC%2FMP3%2FDaft+Punk-Discovery-MP3-2001-OLD-FTP</link></item>
+        <item><path>${live}</path></item>
+        <item><path>${root}</path></item>
+      </rss>` };
+    }
+    assert.equal(request.method, "PROPFIND");
+    assert.equal(request.headers?.Depth, "1");
+    assert.ok(request.url === origin + stale || request.url === origin + live);
+    listed.push(request.url);
+    if (request.url === origin + stale || !available) return { status: 404, body: "" };
+    const hrefs = [file, ...album.tracks.slice(1).map((track) =>
+      live + track.trackNumber + "_" + encodeURIComponent(track.title) + ".mp3"),
+      stale + "01_One%20More%20Time.mp3"];
+    return { status: 200, body: `<multistatus>${hrefs.map((href) =>
+      `<response><href>${href}</href><getcontentlength>5000000</getcontentlength></response>`).join("")}</multistatus>` };
+  };
+
+  const cache = new KVCache(env);
+  cache.set(`album_v2:${album.id}`, album, 3_600_000);
+  const handle = createHandler(env);
+  const resolve = () => handle({
+    method: "POST", path: "/ether/v1/kinds/music/resolve", body: { item: trackItemFor(album, 0) },
+  }).body as { sources: Array<{ url: string }>; reason?: string };
+
+  assert.equal(resolve().sources[0]?.url, origin + file);
+  assert.equal(resolve().sources[0]?.url, origin + file);
+  assert.deepEqual(listed.sort(), [origin + stale, origin + live].sort());
+
+  available = false;
+  for (const key of env.kv.list("dav_v1:").filter((key) => key.includes(":folder:v2:"))) env.kv.delete(key);
+  const missing = resolve();
+  assert.deepEqual(missing.sources, []);
+  assert.match(missing.reason ?? "", /could not find the release folder/);
+});
+
 function trackItemFor(album: CanonicalAlbum, trackIdx: number): KindItem {
   const tr = album.tracks[trackIdx];
   return {

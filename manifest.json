@@ -21,12 +21,6 @@
         "fetchBytes": 536870912
       }
     },
-    "schedule": [
-      {
-        "every": "15m",
-        "call": "/ether/scene-ftp-index"
-      }
-    ],
     "capabilities": [
       "catalog_provider",
       "kind_resolver",
