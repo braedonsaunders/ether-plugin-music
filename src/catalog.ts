@@ -1871,7 +1871,7 @@ export class MusicCatalog {
     if (page.failed) {
       // A discography Deezer did not answer must not be stored as complete: Ether records the
       // expansion as failed and tries again after its cooldown instead of keeping a partial list.
-      throw new Error(`artist ${deezerArtistId} discography unavailable`);
+      throw new Error(`artist ${deezerArtistId} catalogue unavailable for the discography`);
     }
     const seed = this.cache.get<CuratedSeedPlan>("curated:seed:v2");
     const seedEntry = seed?.artists.find((a) => a.deezerId === deezerArtistId);
@@ -2046,7 +2046,7 @@ export class MusicCatalog {
       requireTrackDetails: false,
       timeoutMs: 1150,
     });
-    if (!canonical) return { items: [], cursor: "" };
+    if (!canonical) throw new Error(`Album ${deezerAlbumId}: catalogue unavailable`);
 
     const albumItem = this.buildAlbumItem(canonical);
     const parentMap = this.cache.get<Record<string, number>>("exp:alb_parent:v1");
@@ -2086,7 +2086,7 @@ export class MusicCatalog {
     const value = String(req.value || "").trim();
     const pageIdx = Math.max(0, Number(cursor || 0) || 0);
     if (!facet || !value) return { items: [] };
-    if (pageIdx > 0) return { items: [] };
+    if (!Number.isInteger(pageIdx)) return { items: [] };
 
     const items: KindItem[] = [];
     const seen = new Set<string>();
@@ -2098,6 +2098,7 @@ export class MusicCatalog {
     };
 
     if (facet === "genres") {
+      if (pageIdx >= 12) return { items: [] };
       const genreId = GENRE_TO_DEEZER_ID[value];
       const tracks = genreId ? this.dz.getGenreChartTracks(genreId, 20) : this.dz.searchTracks(value, 15, 2500);
       const artistAlbums = new Map<number, { name: string; albumIds: number[] }>();
@@ -2112,54 +2113,59 @@ export class MusicCatalog {
           rec.albumIds.push(tr.album.id);
         }
       }
-      let count = 0;
-      for (const [aid, info] of artistAlbums.entries()) {
-        if (count >= 12) break;
-        const fullArtist = this.dz.getArtist(aid);
-        add(
-          this.buildArtistItem({
-            deezerId: aid,
-            name: fullArtist?.name || info.name,
-            pictureXL: fullArtist?.picture_xl || "",
-            pictureBig: fullArtist?.picture_big || "",
-            fans: fullArtist?.nb_fan || 0,
-            nbAlbum: fullArtist?.nb_album || 0,
-            genres: [value],
-            curation: [],
-            chartAlbumIds: info.albumIds,
-            newReleaseAlbumIds: [],
-            classic: false,
-            era: "2020s",
-            chartBonus: 0.3,
-            latestReleaseSec: 0,
-            latestYear: 0,
-          })
-        );
-        for (const alId of info.albumIds) {
-          const canonical = this.loadCanonicalAlbum(alId, { artistGenres: [value], allowMusicBrainz: false });
-          if (!canonical) continue;
-          const albItem = this.buildAlbumItem(canonical);
-          albItem.parentId = artistExternalId(aid);
-          add(albItem);
-          for (const trItem of this.buildTrackItems(canonical)) add(trItem);
-        }
-        count++;
+      // Keep an artist and its albums together so Ether can commit each page
+      // independently, with no catalog transaction across HTTP requests.
+      const entries = [...artistAlbums.entries()].slice(0, 12);
+      const entry = entries[pageIdx];
+      if (!entry) return { items: [] };
+      const [aid, info] = entry;
+      const fullArtist = this.dz.getArtist(aid, 400);
+      add(
+        this.buildArtistItem({
+          deezerId: aid,
+          name: fullArtist?.name || info.name,
+          pictureXL: fullArtist?.picture_xl || "",
+          pictureBig: fullArtist?.picture_big || "",
+          fans: fullArtist?.nb_fan || 0,
+          nbAlbum: fullArtist?.nb_album || 0,
+          genres: [value],
+          curation: [],
+          chartAlbumIds: info.albumIds,
+          newReleaseAlbumIds: [],
+          classic: false,
+          era: "2020s",
+          chartBonus: 0.3,
+          latestReleaseSec: 0,
+          latestYear: 0,
+        })
+      );
+      for (const alId of info.albumIds) {
+        const canonical = this.loadCanonicalAlbum(alId, {
+          artistGenres: [value],
+          allowMusicBrainz: false,
+          timeoutMs: 1100,
+        });
+        if (!canonical) continue;
+        const albItem = this.buildAlbumItem(canonical);
+        albItem.parentId = artistExternalId(aid);
+        add(albItem);
+        for (const trItem of this.buildTrackItems(canonical)) add(trItem);
       }
       this.recordStubsFromItems(items);
-      return { items };
+      return { items, cursor: pageIdx + 1 < entries.length ? String(pageIdx + 1) : "" };
     }
 
     if (facet === "decade") {
-      const queries = DECADE_QUERIES[value] || [value];
-      for (const q of queries.slice(0, 4)) {
-        const found = this.search(q, 25);
-        for (const it of found.items) add(it);
-      }
+      const queries = (DECADE_QUERIES[value] || [value]).slice(0, 4);
+      const query = queries[pageIdx];
+      if (query === undefined) return { items: [] };
+      const found = this.search(query, 25);
+      for (const it of found.items) add(it);
       this.recordStubsFromItems(items);
-      return { items };
+      return { items, cursor: pageIdx + 1 < queries.length ? String(pageIdx + 1) : "" };
     }
 
-    if (facet === "featuredArtists") {
+    if (facet === "featuredArtists" && pageIdx === 0) {
       const found = this.search(value, 30);
       for (const it of found.items) add(it);
       this.recordStubsFromItems(items);
