@@ -66,9 +66,17 @@
           "description": "$t:playback_sources_help",
           "items": {
             "type": "string",
-            "enum": ["webdav", "qobuz", "releases"]
+            "enum": [
+              "webdav",
+              "qobuz",
+              "releases"
+            ]
           },
-          "default": ["webdav", "qobuz", "releases"],
+          "default": [
+            "webdav",
+            "qobuz",
+            "releases"
+          ],
           "options": [
             {
               "value": "webdav",
@@ -88,7 +96,11 @@
           "type": "string",
           "title": "Audio quality preference",
           "description": "Preferred format when ranking album releases.",
-          "enum": ["flac_preferred", "lossless_only", "high_bitrate"],
+          "enum": [
+            "flac_preferred",
+            "lossless_only",
+            "high_bitrate"
+          ],
           "default": "flac_preferred"
         },
         "newznabCategories": {
@@ -116,7 +128,11 @@
               "label": "Balanced (smaller files)"
             }
           ],
-          "enum": ["uhd_preferred", "1080p_preferred", "balanced"],
+          "enum": [
+            "uhd_preferred",
+            "1080p_preferred",
+            "balanced"
+          ],
           "default": "uhd_preferred"
         },
         "concertNewznabCategories": {
@@ -144,7 +160,11 @@
               "label": "Large"
             }
           ],
-          "enum": ["compact", "standard", "large"],
+          "enum": [
+            "compact",
+            "standard",
+            "large"
+          ],
           "default": "standard"
         },
         "enrichMusicBrainz": {
@@ -157,7 +177,11 @@
           "type": "string",
           "kind": "select",
           "title": "Qobuz sound quality",
-          "enum": ["best", "cd", "mp3"],
+          "enum": [
+            "best",
+            "cd",
+            "mp3"
+          ],
           "default": "best",
           "options": [
             {
@@ -330,7 +354,10 @@
                     "sort": "rating",
                     "direction": "desc",
                     "facet": "genres",
-                    "values": ["Pop", "R&B & Soul"]
+                    "values": [
+                      "Pop",
+                      "R&B & Soul"
+                    ]
                   },
                   {
                     "key": "concerts-metal",
@@ -348,7 +375,10 @@
                     "sort": "rating",
                     "direction": "desc",
                     "facet": "genres",
-                    "values": ["Electronic", "Indie & Alternative"]
+                    "values": [
+                      "Electronic",
+                      "Indie & Alternative"
+                    ]
                   },
                   {
                     "key": "concerts-classic",
@@ -634,7 +664,13 @@
               "type": "enum",
               "label": "Release type",
               "indexed": true,
-              "enum": ["album", "ep", "single", "live", "compilation"]
+              "enum": [
+                "album",
+                "ep",
+                "single",
+                "live",
+                "compilation"
+              ]
             },
             {
               "key": "popularity",
@@ -804,8 +840,15 @@
               "venue"
             ],
             "expand": {
-              "facets": ["genres", "decade", "featuredArtists"],
-              "levels": ["artist", "album"],
+              "facets": [
+                "genres",
+                "decade",
+                "featuredArtists"
+              ],
+              "levels": [
+                "artist",
+                "album"
+              ],
               "ttlHours": 168
             }
           },
@@ -822,7 +865,9 @@
             "continuation": true
           },
           "import": {
-            "links": ["deezer"],
+            "links": [
+              "deezer"
+            ],
             "identify": true
           }
         }
@@ -835,7 +880,9 @@
           "pathPrefix": "/subsonic",
           "auth": "query_credentials",
           "icon": "assets/subsonic.svg",
-          "libraries": ["music"],
+          "libraries": [
+            "music"
+          ],
           "clients": [
             "Symfonium",
             "Feishin",
@@ -846,7 +893,10 @@
             "DSub",
             "Supersonic"
           ],
-          "searchPaths": ["/rest/search2", "/rest/search3"]
+          "searchPaths": [
+            "/rest/search2",
+            "/rest/search3"
+          ]
         }
       ],
       "integrations": [
@@ -855,9 +905,18 @@
           "role": "source",
           "label": "$t:scene_ftp_name",
           "description": "$t:scene_ftp_description",
-          "mediaKinds": ["music"],
-          "requiredFields": ["webdavUsername", "webdavPassword"],
-          "settings": ["webdavUsername", "webdavPassword", "webdavConnections"]
+          "mediaKinds": [
+            "music"
+          ],
+          "requiredFields": [
+            "webdavUsername",
+            "webdavPassword"
+          ],
+          "settings": [
+            "webdavUsername",
+            "webdavPassword",
+            "webdavConnections"
+          ]
         },
         {
           "key": "qobuz",
@@ -865,7 +924,9 @@
           "label": "Qobuz",
           "description": "Play music with your Qobuz subscription.",
           "logo": "assets/qobuz.svg",
-          "mediaKinds": ["music"],
+          "mediaKinds": [
+            "music"
+          ],
           "requiredFields": [],
           "settings": [
             "qobuzToken",
