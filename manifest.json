@@ -943,6 +943,7 @@
           "key": "scene-ftp",
           "role": "source",
           "label": "$t:scene_ftp_name",
+          "description": "$t:scene_ftp_description",
           "mediaKinds": [
             "music"
           ],

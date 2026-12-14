@@ -1,5 +1,6 @@
 {
   "scene_ftp_name": "Scene-FTP",
+  "scene_ftp_description": "Music from your Scene-FTP account.",
   "scene_ftp_address": "Scene-FTP address",
   "scene_ftp_username": "Username",
   "scene_ftp_password": "Password",
