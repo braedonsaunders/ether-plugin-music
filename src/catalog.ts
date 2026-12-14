@@ -2137,7 +2137,7 @@ export class MusicCatalog {
           chartBonus: 0.3,
           latestReleaseSec: 0,
           latestYear: 0,
-        })
+        }),
       );
       for (const alId of info.albumIds) {
         const canonical = this.loadCanonicalAlbum(alId, {

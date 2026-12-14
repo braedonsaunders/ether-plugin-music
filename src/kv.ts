@@ -1,31 +1,22 @@
 import { DEFAULT_PLAYBACK_SOURCES } from "./types.ts";
 import type { PlaybackSource } from "./types.ts";
-import type {
-  HostEnv,
-  PluginSettings,
-  QualityPreference,
-  VideoQualityPreference,
-  CuratedSize,
-} from "./types.ts";
+import type { HostEnv, PluginSettings, QualityPreference, VideoQualityPreference, CuratedSize } from "./types.ts";
 
-const FATAL_FAULT_CODES = new Set([
-  "aborted",
-  "cancelled",
-  "canceled",
-  "deadline_exceeded",
-  "timeout",
-  "governance",
-]);
+const FATAL_FAULT_CODES = new Set(["aborted", "cancelled", "canceled", "deadline_exceeded", "timeout", "governance"]);
 
 function extractFaultCode(err: unknown, msg: string): string {
   const rec = err as { code?: unknown; Code?: unknown };
-  const direct = String(rec?.code || rec?.Code || "").trim().toLowerCase();
+  const direct = String(rec?.code || rec?.Code || "")
+    .trim()
+    .toLowerCase();
   if (direct) return direct;
   const at = msg.indexOf("__ETHER_FAULT__");
   if (at >= 0) {
     try {
       const parsed = JSON.parse(msg.slice(at + "__ETHER_FAULT__".length));
-      const c = String(parsed?.code || parsed?.Code || "").trim().toLowerCase();
+      const c = String(parsed?.code || parsed?.Code || "")
+        .trim()
+        .toLowerCase();
       if (c) return c;
     } catch {
       // Bare __ETHER_FAULT__ string without JSON payload.
@@ -83,15 +74,23 @@ export function defaultHostEnv(): HostEnv {
   return {
     now: () => Date.now(),
     log: (...args: unknown[]) => {
-      try { g.log(...args); } catch { /* ignore */ }
+      try {
+        g.log(...args);
+      } catch {
+        /* ignore */
+      }
     },
     kv: {
       get: (k: string) => {
         const v = g.kv.get(k);
         return typeof v === "string" ? v : null;
       },
-      put: (k: string, v: string) => { g.kv.put(k, v); },
-      delete: (k: string) => { g.kv.delete(k); },
+      put: (k: string, v: string) => {
+        g.kv.put(k, v);
+      },
+      delete: (k: string) => {
+        g.kv.delete(k);
+      },
       list: (prefix = "") => {
         const res = g.kv.list(prefix);
         return Array.isArray(res) ? res : [];
@@ -101,25 +100,36 @@ export function defaultHostEnv(): HostEnv {
       fetch: (req) => g.http.fetch(req),
       fetchToCache: g.http.fetchToCache ? (req) => g.http.fetchToCache(req) : undefined,
     },
-    cache: g.cache?.read && g.cache?.delete && g.cache?.put ? {
-      put: (library, name, body) => g.cache.put(library, name, body),
-      read: (ref, range) => g.cache.read(ref, range),
-      delete: (ref) => g.cache.delete(ref),
-    } : undefined,
-    secret: g.secret?.set ? {
-      get: (key) => {
-        try {
-          return String(g.secret.get(key) || "");
-        } catch (error) {
-          if (error instanceof Error && /is not saved/i.test(error.message)) return "";
-          throw error;
+    cache:
+      g.cache?.read && g.cache?.delete && g.cache?.put
+        ? {
+            put: (library, name, body) => g.cache.put(library, name, body),
+            read: (ref, range) => g.cache.read(ref, range),
+            delete: (ref) => g.cache.delete(ref),
+          }
+        : undefined,
+    secret: g.secret?.set
+      ? {
+          get: (key) => {
+            try {
+              return String(g.secret.get(key) || "");
+            } catch (error) {
+              if (error instanceof Error && /is not saved/i.test(error.message)) return "";
+              throw error;
+            }
+          },
+          set: (key, value, ttlSec) => {
+            g.secret.set(key, value, ttlSec);
+          },
         }
-      },
-      set: (key, value, ttlSec) => { g.secret.set(key, value, ttlSec); },
-    } : undefined,
+      : undefined,
     settings: {
       get: () => {
-        try { return g.settings.get() || {}; } catch { return {}; }
+        try {
+          return g.settings.get() || {};
+        } catch {
+          return {};
+        }
       },
     },
     sources: {
@@ -132,31 +142,30 @@ export const DEFAULT_CATEGORIES = "3000,3010,3040,3050,3060";
 const LEGACY_DEFAULT_CATEGORIES = "3000,3010,3040";
 
 export function readSettings(env: HostEnv, reqSettings?: Record<string, unknown>): PluginSettings {
-  const base = reqSettings && Object.keys(reqSettings).length > 0
-    ? reqSettings
-    : env.settings.get();
+  const base = reqSettings && Object.keys(reqSettings).length > 0 ? reqSettings : env.settings.get();
   const qp = String(base?.qualityPreference || "flac_preferred");
-  const qualityPreference: QualityPreference =
-    qp === "lossless_only" || qp === "high_bitrate" ? qp : "flac_preferred";
+  const qualityPreference: QualityPreference = qp === "lossless_only" || qp === "high_bitrate" ? qp : "flac_preferred";
   const vqp = String(base?.videoQualityPreference || "uhd_preferred");
   const videoQualityPreference: VideoQualityPreference =
     vqp === "1080p_preferred" || vqp === "balanced" ? vqp : "uhd_preferred";
   const cs = String(base?.curatedSize || "standard");
-  const curatedSize: CuratedSize =
-    cs === "compact" || cs === "large" ? cs : "standard";
+  const curatedSize: CuratedSize = cs === "compact" || cs === "large" ? cs : "standard";
   // Audio/Other (3050) and Audio/Foreign (3060) too: some indexers file K-pop, J-pop and other
   // non-English music under Foreign, and not every indexer includes sub-categories when 3000 is
   // searched. The old default, which settings may hold unchanged, means "the default" and moves with it.
   const savedCats = String(base?.newznabCategories || "").replace(/\s+/g, "");
   const cats = !savedCats || savedCats === LEGACY_DEFAULT_CATEGORIES ? DEFAULT_CATEGORIES : savedCats;
   const concertCats =
-    String(base?.concertNewznabCategories || "2000,2040,2045,3020,5000").trim() ||
-    "2000,2040,2045,3020,5000";
+    String(base?.concertNewznabCategories || "2000,2040,2045,3020,5000").trim() || "2000,2040,2045,3020,5000";
   const configuredSources = base?.playbackSources;
   const playbackSources = Array.isArray(configuredSources)
-    ? [...new Set(configuredSources.filter((source): source is PlaybackSource =>
-      DEFAULT_PLAYBACK_SOURCES.some((known) => known === source)
-    ))]
+    ? [
+        ...new Set(
+          configuredSources.filter((source): source is PlaybackSource =>
+            DEFAULT_PLAYBACK_SOURCES.some((known) => known === source),
+          ),
+        ),
+      ]
     : DEFAULT_PLAYBACK_SOURCES;
   const enrichMusicBrainz = base?.enrichMusicBrainz !== false;
   return {
@@ -191,11 +200,7 @@ const LEGACY_BLOAT_PREFIXES = [
   "concert_rel_v1:",
 ];
 
-const BULKY_RAW_DEEZER_PREFIXES = [
-  "dz:album:",
-  "dz:search:",
-  "dz:artist:",
-];
+const BULKY_RAW_DEEZER_PREFIXES = ["dz:album:", "dz:search:", "dz:artist:"];
 
 const BLOAT_SWEPT_KEY = "kv:bloat_swept:v1";
 
@@ -438,7 +443,10 @@ export class KVCache {
     }
 
     if (deleted > 0) {
-      this.env.log("info", `kv: swept ${deleted} legacy/bulky cache keys${moreRemains ? " (more remaining)" : " (clean)"}`);
+      this.env.log(
+        "info",
+        `kv: swept ${deleted} legacy/bulky cache keys${moreRemains ? " (more remaining)" : " (clean)"}`,
+      );
     }
     if (!moreRemains) {
       this.set(BLOAT_SWEPT_KEY, true, 24 * HOUR_MS);

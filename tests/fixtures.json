@@ -1,7 +1,7 @@
 {
   "cases": [
     {
-      "name": "Music 0.4.7",
+      "name": "Music 0.4.8",
       "method": "GET",
       "path": "/ether/health",
       "wantStatus": 200,
