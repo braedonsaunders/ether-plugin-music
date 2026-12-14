@@ -1,5 +1,4 @@
-import { DEFAULT_PLAYBACK_SOURCES } from "./types.ts";
-import type { PlaybackSource } from "./types.ts";
+import { DEFAULT_PLAYBACK_SOURCES, DEFAULT_RELEASE_SOURCES } from "./types.ts";
 import type {
   HostEnv,
   PluginSettings,
@@ -131,6 +130,11 @@ export function defaultHostEnv(): HostEnv {
 export const DEFAULT_CATEGORIES = "3000,3010,3040,3050,3060";
 const LEGACY_DEFAULT_CATEGORIES = "3000,3010,3040";
 
+function readSourceOrder<T extends string>(value: unknown, defaults: readonly T[]): readonly T[] {
+  if (!Array.isArray(value)) return defaults;
+  return [...new Set(value.filter((source): source is T => defaults.some((known) => known === source)))];
+}
+
 export function readSettings(env: HostEnv, reqSettings?: Record<string, unknown>): PluginSettings {
   const base = reqSettings && Object.keys(reqSettings).length > 0
     ? reqSettings
@@ -152,19 +156,10 @@ export function readSettings(env: HostEnv, reqSettings?: Record<string, unknown>
   const concertCats =
     String(base?.concertNewznabCategories || "2000,2040,2045,3020,5000").trim() ||
     "2000,2040,2045,3020,5000";
-  const configuredSources = base?.playbackSources;
-  const playbackSources = Array.isArray(configuredSources)
-    ? [
-        ...new Set(
-          configuredSources.filter((source): source is PlaybackSource =>
-            DEFAULT_PLAYBACK_SOURCES.some((known) => known === source),
-          ),
-        ),
-      ]
-    : DEFAULT_PLAYBACK_SOURCES;
   const enrichMusicBrainz = base?.enrichMusicBrainz !== false;
   return {
-    playbackSources,
+    playbackSources: readSourceOrder(base?.playbackSources, DEFAULT_PLAYBACK_SOURCES),
+    releaseSources: readSourceOrder(base?.releaseSources, DEFAULT_RELEASE_SOURCES),
     qobuzQuality: base?.qobuzQuality === "cd" || base?.qobuzQuality === "mp3" ? base.qobuzQuality : "best",
     qualityPreference,
     newznabCategories: cats,

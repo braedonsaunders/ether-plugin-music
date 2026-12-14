@@ -92,6 +92,39 @@
             }
           ]
         },
+        "releaseSources": {
+          "type": "array",
+          "kind": "orderedList",
+          "title": "$t:release_sources",
+          "description": "$t:release_sources_help",
+          "items": {
+            "type": "string",
+            "enum": [
+              "debrid",
+              "usenet",
+              "plugin"
+            ]
+          },
+          "default": [
+            "debrid",
+            "usenet",
+            "plugin"
+          ],
+          "options": [
+            {
+              "value": "debrid",
+              "label": "$t:release_source_debrid"
+            },
+            {
+              "value": "usenet",
+              "label": "$t:release_source_usenet"
+            },
+            {
+              "value": "plugin",
+              "label": "$t:release_source_plugins"
+            }
+          ]
+        },
         "qualityPreference": {
           "type": "string",
           "title": "Audio quality preference",

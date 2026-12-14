@@ -1,4 +1,5 @@
-import { DEFAULT_PLAYBACK_SOURCES } from "./types.ts";
+import type { ReleaseSource } from "./types.ts";
+import { DEFAULT_PLAYBACK_SOURCES, DEFAULT_RELEASE_SOURCES } from "./types.ts";
 import type {
   CachedAlbumResolution,
   CachedConcertResolution,
@@ -301,6 +302,11 @@ export function capFileListProbes<T extends { cand: SourceCandidate }>(ordered: 
     ...ordered.filter((x) => !isPluginCandidate(x.cand)).slice(0, MAX_FILE_LIST_PROBES),
     ...ordered.filter((x) => isPluginCandidate(x.cand)).slice(0, MAX_PLUGIN_PROBES),
   ];
+}
+
+function releaseSourceOf(candidate: SourceCandidate): ReleaseSource {
+  if (isPluginCandidate(candidate)) return "plugin";
+  return isUsenetCandidate(candidate) ? "usenet" : "debrid";
 }
 
 export function candidateRefOf(c: SourceCandidate): string {
@@ -1491,6 +1497,21 @@ export class AlbumResolver {
    * interactive route budget (emitting { pending: true, retryInMs: 250 } only if additional file
    * probes are still needed). Never blocks on background WaitBackground gates.
    */
+  private get releaseSources(): readonly ReleaseSource[] {
+    return this.settings.releaseSources ?? DEFAULT_RELEASE_SOURCES;
+  }
+
+  private releasePriority(source: ReleaseSource): number {
+    return this.releaseSources.indexOf(source);
+  }
+
+  // Keep in-progress work and negative cache entries from one source
+  // selection from hiding results after the owner changes that selection.
+  private releaseKey(key: string): string {
+    const order = this.releaseSources.join(",");
+    return order === DEFAULT_RELEASE_SOURCES.join(",") ? key : `${key}:sources:${order}`;
+  }
+
   resolve(req: KindResolveRequest, budgetMs?: number): KindResolveResponse {
     this.callBudgetMs = budgetMs;
     const item = req.item;
@@ -1498,7 +1519,9 @@ export class AlbumResolver {
 
     const configured = this.settings.playbackSources ?? DEFAULT_PLAYBACK_SOURCES;
     if (item.level === "concert" || item.id.startsWith("co-")) {
-      return configured.includes("releases") ? this.resolveConcert(req) : { sources: [] };
+      return configured.includes("releases") && this.releaseSources.some((source) => source !== "plugin")
+        ? this.resolveConcert(req)
+        : { sources: [] };
     }
 
     const excluded = new Set((Array.isArray(req.client?.exclude) ? req.client.exclude : []).map(String));
@@ -1535,7 +1558,7 @@ export class AlbumResolver {
           const match = this.qobuz?.resolve(item, this.settings.qobuzQuality ?? "best");
           if (match) return { sources: [match] };
         }
-      } else {
+      } else if (this.releaseSources.length) {
         const response = this.resolveTrackReleases(item, excluded, hostRefused);
         if (response.pending || response.sources.length || req.source) return response;
         empty = response;
@@ -1574,9 +1597,9 @@ export class AlbumResolver {
           `sq_v2:${albumId}:`,
         );
         if (refusedAnswer) return refusedAnswer;
-        this.cache.delete(albumCacheKey(albumId));
-        this.cache.delete(`alb_rel_v6:${albumId}`);
-        this.cache.delete(albumStageKey(albumId));
+        this.cache.delete(this.releaseKey(albumCacheKey(albumId)));
+        this.cache.delete(this.releaseKey(`alb_rel_v6:${albumId}`));
+        this.cache.delete(this.releaseKey(albumStageKey(albumId)));
       } else {
         // The album was found but not this song on it: look for the song on its other releases.
         return this.resolveRecording(item, excluded, NEGATIVE_RESPONSE_EMPTY_TTL_SEC);
@@ -1593,7 +1616,7 @@ export class AlbumResolver {
     }
     if (step.inconclusive) return { sources: [], ttlSec: 30 };
 
-    const fresh = this.cache.get<CachedAlbumResolution>(albumCacheKey(albumId));
+    const fresh = this.cache.get<CachedAlbumResolution>(this.releaseKey(albumCacheKey(albumId)));
     if (!fresh || fresh.releases.length === 0) {
       return this.resolveRecording(
         item,
@@ -1712,10 +1735,10 @@ export class AlbumResolver {
       if (excluded.size === 0) return { sources: [], ttlSec: emptyTtlSec };
       const refusedAnswer = this.refusedCopiesAnswer(item, releasesForItem(done.releases, item.id), excluded, hostRefused, `sq_v2:${recId}-`, false);
       if (refusedAnswer) return refusedAnswer;
-      this.cache.delete(albumCacheKey(recId));
-      this.cache.delete(`alb_rel_v6:${recId}`);
+      this.cache.delete(this.releaseKey(albumCacheKey(recId)));
+      this.cache.delete(this.releaseKey(`alb_rel_v6:${recId}`));
     }
-    let plan = this.cache.get<RecordingPlan>(recordingPlanKey(isrc));
+    let plan = this.cache.get<RecordingPlan>(this.releaseKey(recordingPlanKey(isrc)));
     if (!plan) {
       const looked = this.catalog.recordingReleases(isrc);
       if (looked.status === "busy") return { pending: true, retryInMs: 1200, sources: [] };
@@ -1724,7 +1747,7 @@ export class AlbumResolver {
         return { sources: [], ttlSec: emptyTtlSec };
       }
       plan = { candidates, idx: 0 };
-      this.cache.set(recordingPlanKey(isrc), plan, ALBUM_CACHE_TTL_MS);
+      this.cache.set(this.releaseKey(recordingPlanKey(isrc)), plan, ALBUM_CACHE_TTL_MS);
     }
     const cand = plan.candidates[plan.idx];
     const synthId = `${recId}-${plan.idx}`;
@@ -1735,21 +1758,21 @@ export class AlbumResolver {
     const step = this.stepResolveAlbum(synthId, item, excluded, RESOLVE_STEP_BUDGET_MS, true);
     if (!step.done) return { pending: true, retryInMs: step.retryInMs ?? 250, sources: [] };
     if (step.inconclusive) return { sources: [], ttlSec: 30 };
-    const fresh = this.cache.get<CachedAlbumResolution>(albumCacheKey(synthId));
+    const fresh = this.cache.get<CachedAlbumResolution>(this.releaseKey(albumCacheKey(synthId)));
     if (fresh && !fresh.negative && fresh.releases.length > 0) {
-      this.cache.set(albumCacheKey(recId), fresh, ALBUM_CACHE_TTL_MS);
-      this.cache.delete(recordingPlanKey(isrc));
+      this.cache.set(this.releaseKey(albumCacheKey(recId)), fresh, ALBUM_CACHE_TTL_MS);
+      this.cache.delete(this.releaseKey(recordingPlanKey(isrc)));
       const sources = this.buildTrackSources(item, releasesForItem(fresh.releases, item.id), excluded);
       if (sources.length > 0) return { sources, ttlSec: 3600 };
     }
     if (!fresh?.negative) return { sources: [], ttlSec: 30 };
     plan.idx++;
     if (plan.idx >= plan.candidates.length) {
-      this.cache.delete(recordingPlanKey(isrc));
+      this.cache.delete(this.releaseKey(recordingPlanKey(isrc)));
       this.rememberRecordingMiss(recId);
       return { sources: [], ttlSec: emptyTtlSec };
     }
-    this.cache.set(recordingPlanKey(isrc), plan, ALBUM_CACHE_TTL_MS);
+    this.cache.set(this.releaseKey(recordingPlanKey(isrc)), plan, ALBUM_CACHE_TTL_MS);
     return { pending: true, retryInMs: 250, sources: [] };
   }
 
@@ -1830,7 +1853,7 @@ export class AlbumResolver {
   private rememberRecordingMiss(recId: string): void {
     const now = this.env.now();
     const record: CachedAlbumResolution = { albumId: recId, resolvedAt: now, expiresAt: now + NEGATIVE_UNMATCHED_CACHE_TTL_MS, releases: [], negative: true, completedSearch: true };
-    this.cache.set(albumCacheKey(recId), record, NEGATIVE_UNMATCHED_CACHE_TTL_MS);
+    this.cache.set(this.releaseKey(albumCacheKey(recId)), record, NEGATIVE_UNMATCHED_CACHE_TTL_MS);
   }
 
   /** The one-song "album" searched for on another release of its recording. */
@@ -1877,7 +1900,9 @@ export class AlbumResolver {
    */
   runAlbumResolveJob(req: KindResolveRequest): { done: boolean; albumId?: string; verifiedCount: number } {
     const item = req.item;
-    if (!item) return { done: true, verifiedCount: 0 };
+    if (!item || !this.releaseSources.length || !(this.settings.playbackSources ?? DEFAULT_PLAYBACK_SOURCES).includes("releases")) {
+      return { done: true, verifiedCount: 0 };
+    }
 
     const hints = (item.hints || {}) as Record<string, unknown>;
     const albumId = String(item.parentId || hints.albumId || "");
@@ -1898,9 +1923,9 @@ export class AlbumResolver {
   }
 
   private cachedAlbum(albumId: string): CachedAlbumResolution | null {
-    const current = this.cache.get<CachedAlbumResolution>(albumCacheKey(albumId));
+    const current = this.cache.get<CachedAlbumResolution>(this.releaseKey(albumCacheKey(albumId)));
     if (current && this.canReuseResolution(current)) return current;
-    const legacy = this.cache.get<CachedAlbumResolution>(`alb_rel_v6:${albumId}`);
+    const legacy = this.cache.get<CachedAlbumResolution>(this.releaseKey(`alb_rel_v6:${albumId}`));
     return legacy && !legacy.negative && legacy.releases.length > 0 ? legacy : null;
   }
 
@@ -2031,7 +2056,7 @@ export class AlbumResolver {
   ): { done: boolean; verifiedCount: number; retryInMs?: number; inconclusive?: boolean } {
     const startMs = this.env.now();
     const excludedSig = Array.from(excluded).sort().join("|");
-    let stage = this.cache.get<ResolveStage>(albumStageKey(albumId));
+    let stage = this.cache.get<ResolveStage>(this.releaseKey(albumStageKey(albumId)));
     if (stage && stage.excludedSig !== excludedSig) {
       stage = null;
     }
@@ -2060,7 +2085,9 @@ export class AlbumResolver {
       }
       stage = {
         album,
-        preRanked: capFileListProbes(searched.ordered),
+        preRanked: capFileListProbes(searched.ordered).sort(
+          (a, b) => this.releasePriority(releaseSourceOf(a.cand)) - this.releasePriority(releaseSourceOf(b.cand)),
+        ),
         nextIdx: 0,
         verified: [],
         archiveFallbacks: [],
@@ -2071,7 +2098,7 @@ export class AlbumResolver {
         usenetChecksUsed: 0,
         usenetCheckDisabled: false,
       };
-      this.cache.set(albumStageKey(albumId), stage, STAGE_CACHE_TTL_MS);
+      this.cache.set(this.releaseKey(albumStageKey(albumId)), stage, STAGE_CACHE_TTL_MS);
 
       if (stage.preRanked.length === 0) {
         return this.finalizeAlbumResolution(albumId, stage);
@@ -2098,7 +2125,7 @@ export class AlbumResolver {
           // We already have a verified match — return it immediately rather than waiting!
           break;
         }
-        this.cache.set(albumStageKey(albumId), stage, STAGE_CACHE_TTL_MS);
+        this.cache.set(this.releaseKey(albumStageKey(albumId)), stage, STAGE_CACHE_TTL_MS);
         return { done: false, verifiedCount: 0 };
       }
 
@@ -2109,29 +2136,29 @@ export class AlbumResolver {
       // cleanly if we already consumed part of the 5s route budget.
       if (isUsenetCandidate(cand) && this.env.now() - startMs >= 900) {
         if (stage.verified.length > 0) break;
-        this.cache.set(albumStageKey(albumId), stage, STAGE_CACHE_TTL_MS);
+        this.cache.set(this.releaseKey(albumStageKey(albumId)), stage, STAGE_CACHE_TTL_MS);
         return { done: false, verifiedCount: 0 };
       }
       if (!isPlugin && !isUsenetCandidate(cand) && !cand.cached && this.env.now() - startMs >= 1500) {
         if (stage.verified.length > 0) break;
-        this.cache.set(albumStageKey(albumId), stage, STAGE_CACHE_TTL_MS);
+        this.cache.set(this.releaseKey(albumStageKey(albumId)), stage, STAGE_CACHE_TTL_MS);
         return { done: false, verifiedCount: 0 };
       }
       if (isFallbackProbe) {
         // A slow optional listing can abort the route. Persist the verified copies
         // first so a continuation on another worker can answer without probing again.
         if (this.env.now() - startMs >= 1500) {
-          this.cache.set(albumStageKey(albumId), stage, STAGE_CACHE_TTL_MS);
+          this.cache.set(this.releaseKey(albumStageKey(albumId)), stage, STAGE_CACHE_TTL_MS);
           return { done: false, verifiedCount: stage.verified.length };
         }
         stage.pluginProbed = true;
-        this.cache.set(albumStageKey(albumId), stage, STAGE_CACHE_TTL_MS);
+        this.cache.set(this.releaseKey(albumStageKey(albumId)), stage, STAGE_CACHE_TTL_MS);
       }
       stage.nextIdx++;
       if (this.probeSingleCandidate(stage, cand, preScore, allowUsenetCheck, startMs)) {
         // Its usenet_check did not fit this slice: it runs first in the next one.
         if (stage.verified.length > 0) break;
-        this.cache.set(albumStageKey(albumId), stage, STAGE_CACHE_TTL_MS);
+        this.cache.set(this.releaseKey(albumStageKey(albumId)), stage, STAGE_CACHE_TTL_MS);
         return { done: false, verifiedCount: 0 };
       }
 
@@ -2188,7 +2215,7 @@ export class AlbumResolver {
    * without remembering a negative, so the next play searches afresh.
    */
   private inconclusive(entityId: string): { done: boolean; verifiedCount: number; retryInMs?: number; inconclusive?: boolean } {
-    const key = `search_retry_v2:${entityId}`;
+    const key = this.releaseKey(`search_retry_v2:${entityId}`);
     const tries = (this.cache.get<number>(key) || 0) + 1;
     this.cache.set(key, tries, INCONCLUSIVE_WINDOW_MS);
     if (tries <= MAX_INCONCLUSIVE_SEARCHES) {
@@ -2200,7 +2227,7 @@ export class AlbumResolver {
 
   private finalizeAlbumResolution(albumId: string, stage: ResolveStage): { done: boolean; verifiedCount: number; retryInMs?: number; inconclusive?: boolean } {
     stage.verified.sort((a, b) =>
-      Number(a.sourceKind === "plugin") - Number(b.sourceKind === "plugin") || b.score - a.score
+      this.releasePriority(a.sourceKind) - this.releasePriority(b.sourceKind) || b.score - a.score
     );
     let finalReleases: VerifiedAlbumRelease[];
     if (stage.verified.length > 0) {
@@ -2212,11 +2239,13 @@ export class AlbumResolver {
     } else {
       const archiveFallbacks = [...(stage.archiveFallbacks || [])].sort((a, b) => b.score - a.score);
       const debridFallbacks = [...(stage.debridFallbacks || [])].sort((a, b) => b.score - a.score);
-      finalReleases = [...archiveFallbacks.slice(0, 2), ...debridFallbacks.slice(0, 2)].slice(0, 3);
+      finalReleases = [...archiveFallbacks.slice(0, 2), ...debridFallbacks.slice(0, 2)]
+        .sort((a, b) => this.releasePriority(a.sourceKind) - this.releasePriority(b.sourceKind))
+        .slice(0, 3);
     }
     if (finalReleases.length === 0 && stage.searchIncomplete) {
       // Nothing playable among what the indexers had answered so far: no verdict yet.
-      this.cache.delete(albumStageKey(albumId));
+      this.cache.delete(this.releaseKey(albumStageKey(albumId)));
       return this.inconclusive(albumId);
     }
 
@@ -2234,8 +2263,8 @@ export class AlbumResolver {
       negative: finalReleases.length === 0,
       completedSearch: finalReleases.length === 0 || undefined,
     };
-    this.cache.set(albumCacheKey(albumId), record, ttlMs);
-    this.cache.delete(albumStageKey(albumId));
+    this.cache.set(this.releaseKey(albumCacheKey(albumId)), record, ttlMs);
+    this.cache.delete(this.releaseKey(albumStageKey(albumId)));
 
     this.env.log(
       "info",
@@ -2418,6 +2447,7 @@ export class AlbumResolver {
         emptyQueries.add(q);
       }
       for (const c of res.candidates) {
+        if (this.releasePriority(releaseSourceOf(c)) < 0) continue;
         const ref = candidateRefOf(c);
         if (excluded.has(ref)) continue;
         if (!byRef.has(ref)) {
@@ -2809,8 +2839,12 @@ export class AlbumResolver {
     const durationSec = Number(hints.durationSec || item.fields?.duration || 0) || undefined;
     const sources: PlayableSource[] = [];
 
-    for (let i = 0; i < releases.length; i++) {
+    const indexes = [...releases.keys()].sort(
+      (a, b) => this.releasePriority(releases[a].sourceKind) - this.releasePriority(releases[b].sourceKind),
+    );
+    for (const i of indexes) {
       const rel = releases[i];
+      if (this.releasePriority(rel.sourceKind) < 0) continue;
       if (excluded.has(rel.releaseId) || excluded.has(`src-${i}-${rel.releaseId}`)) continue;
       const trackMap = rel.tracks[item.id];
       if (!trackMap) continue;
@@ -2867,10 +2901,10 @@ export class AlbumResolver {
       (Array.isArray(req.client?.exclude) ? req.client!.exclude : []).map((s) => String(s))
     );
 
-    const current = this.cache.get<CachedConcertResolution>(concertCacheKey(concertId));
+    const current = this.cache.get<CachedConcertResolution>(this.releaseKey(concertCacheKey(concertId)));
     let cached = current && this.canReuseResolution(current) ? current : null;
     if (!cached) {
-      const legacy = this.cache.get<CachedConcertResolution>(`concert_rel_v2:${concertId}`);
+      const legacy = this.cache.get<CachedConcertResolution>(this.releaseKey(`concert_rel_v2:${concertId}`));
       if (legacy && !legacy.negative && legacy.releases.length > 0) cached = legacy;
     }
     if (cached) {
@@ -2882,9 +2916,9 @@ export class AlbumResolver {
         return { sources, ttlSec: 3600 };
       }
       if (excluded.size > 0) {
-        this.cache.delete(concertCacheKey(concertId));
-        this.cache.delete(`concert_rel_v2:${concertId}`);
-        this.cache.delete(concertStageKey(concertId));
+        this.cache.delete(this.releaseKey(concertCacheKey(concertId)));
+        this.cache.delete(this.releaseKey(`concert_rel_v2:${concertId}`));
+        this.cache.delete(this.releaseKey(concertStageKey(concertId)));
       } else {
         return { sources: [], ttlSec: NEGATIVE_RESPONSE_EMPTY_TTL_SEC };
       }
@@ -2900,7 +2934,7 @@ export class AlbumResolver {
     }
     if (step.inconclusive) return { sources: [], ttlSec: 30 };
 
-    const fresh = this.cache.get<CachedConcertResolution>(concertCacheKey(concertId));
+    const fresh = this.cache.get<CachedConcertResolution>(this.releaseKey(concertCacheKey(concertId)));
     if (!fresh || fresh.releases.length === 0) {
       return {
         sources: [],
@@ -3039,6 +3073,8 @@ export class AlbumResolver {
         emptyQueries.push(q);
       }
       for (const c of res.candidates) {
+        const source = releaseSourceOf(c);
+        if (source === "plugin" || this.releasePriority(source) < 0) continue;
         const ref = candidateRefOf(c);
         if (excluded.has(ref)) continue;
         if (!byRef.has(ref)) {
@@ -3134,7 +3170,7 @@ export class AlbumResolver {
       ...orderedDebrid,
       ...usenetDedup.slice(0, MAX_USENET_PROBES),
       ...unconfirmedDebrid.slice(0, 4),
-    ];
+    ].sort((a, b) => this.releasePriority(releaseSourceOf(a.cand)) - this.releasePriority(releaseSourceOf(b.cand)));
     this.env.log(
       "info",
       `resolve-concert: ${concert.id} raw=${rawCandidates.length} debridChecked=${hashesToCheck.length} preRanked=${preRanked.length} debrid=${debridRanked.length} usenet=${usenetDedup.length} unconfirmedDebrid=${Math.min(4, unconfirmedDebrid.length)}`
@@ -3151,7 +3187,7 @@ export class AlbumResolver {
   ): { done: boolean; verifiedCount: number; retryInMs?: number; inconclusive?: boolean } {
     const startMs = this.env.now();
     const excludedSig = Array.from(excluded).sort().join("|");
-    let stage = this.cache.get<ConcertResolveStage>(concertStageKey(concertId));
+    let stage = this.cache.get<ConcertResolveStage>(this.releaseKey(concertStageKey(concertId)));
     if (stage && stage.excludedSig !== excludedSig) {
       stage = null;
     }
@@ -3188,7 +3224,7 @@ export class AlbumResolver {
         usenetChecksUsed: 0,
         usenetCheckDisabled: false,
       };
-      this.cache.set(concertStageKey(concertId), stage, STAGE_CACHE_TTL_MS);
+      this.cache.set(this.releaseKey(concertStageKey(concertId)), stage, STAGE_CACHE_TTL_MS);
 
       if (stage.preRanked.length === 0) {
         return this.finalizeConcertResolution(concertId, stage);
@@ -3205,25 +3241,25 @@ export class AlbumResolver {
       }
       if (stage.nextIdx > 0 && this.env.now() - startMs >= budgetMs) {
         if (stage.verified.length > 0) break;
-        this.cache.set(concertStageKey(concertId), stage, STAGE_CACHE_TTL_MS);
+        this.cache.set(this.releaseKey(concertStageKey(concertId)), stage, STAGE_CACHE_TTL_MS);
         return { done: false, verifiedCount: 0 };
       }
 
       const { cand, score: preScore } = stage.preRanked[stage.nextIdx];
       if (isUsenetCandidate(cand) && this.env.now() - startMs >= 900) {
         if (stage.verified.length > 0) break;
-        this.cache.set(concertStageKey(concertId), stage, STAGE_CACHE_TTL_MS);
+        this.cache.set(this.releaseKey(concertStageKey(concertId)), stage, STAGE_CACHE_TTL_MS);
         return { done: false, verifiedCount: 0 };
       }
       if (!isUsenetCandidate(cand) && !cand.cached && this.env.now() - startMs >= 1500) {
         if (stage.verified.length > 0) break;
-        this.cache.set(concertStageKey(concertId), stage, STAGE_CACHE_TTL_MS);
+        this.cache.set(this.releaseKey(concertStageKey(concertId)), stage, STAGE_CACHE_TTL_MS);
         return { done: false, verifiedCount: 0 };
       }
       stage.nextIdx++;
       if (this.probeSingleConcertCandidate(stage, cand, preScore, allowUsenetCheck, startMs)) {
         if (stage.verified.length > 0) break;
-        this.cache.set(concertStageKey(concertId), stage, STAGE_CACHE_TTL_MS);
+        this.cache.set(this.releaseKey(concertStageKey(concertId)), stage, STAGE_CACHE_TTL_MS);
         return { done: false, verifiedCount: 0 };
       }
 
@@ -3359,18 +3395,20 @@ export class AlbumResolver {
     concertId: string,
     stage: ConcertResolveStage
   ): { done: boolean; verifiedCount: number; retryInMs?: number; inconclusive?: boolean } {
-    stage.verified.sort((a, b) => b.score - a.score);
+    stage.verified.sort((a, b) => this.releasePriority(a.sourceKind) - this.releasePriority(b.sourceKind) || b.score - a.score);
     let finalReleases: VerifiedConcertRelease[];
     if (stage.verified.length > 0) {
       finalReleases = stage.verified.slice(0, MAX_CACHED_RELEASES);
     } else {
       const archiveFallbacks = [...(stage.archiveFallbacks || [])].sort((a, b) => b.score - a.score);
       const debridFallbacks = [...(stage.debridFallbacks || [])].sort((a, b) => b.score - a.score);
-      finalReleases = [...archiveFallbacks.slice(0, 2), ...debridFallbacks.slice(0, 2)].slice(0, 3);
+      finalReleases = [...archiveFallbacks.slice(0, 2), ...debridFallbacks.slice(0, 2)]
+        .sort((a, b) => this.releasePriority(a.sourceKind) - this.releasePriority(b.sourceKind))
+        .slice(0, 3);
     }
     if (finalReleases.length === 0 && stage.searchIncomplete) {
       // Nothing playable among what the indexers had answered so far: no verdict yet.
-      this.cache.delete(concertStageKey(concertId));
+      this.cache.delete(this.releaseKey(concertStageKey(concertId)));
       return this.inconclusive(concertId);
     }
 
@@ -3388,8 +3426,8 @@ export class AlbumResolver {
       negative: finalReleases.length === 0,
       completedSearch: finalReleases.length === 0 || undefined,
     };
-    this.cache.set(concertCacheKey(concertId), record, ttlMs);
-    this.cache.delete(concertStageKey(concertId));
+    this.cache.set(this.releaseKey(concertCacheKey(concertId)), record, ttlMs);
+    this.cache.delete(this.releaseKey(concertStageKey(concertId)));
 
     this.env.log(
       "info",
@@ -3407,8 +3445,12 @@ export class AlbumResolver {
     const durationSec = Number(hints.durationSec || item.fields?.duration || 0) || undefined;
     const sources: PlayableSource[] = [];
 
-    for (let i = 0; i < releases.length; i++) {
+    const indexes = [...releases.keys()].sort(
+      (a, b) => this.releasePriority(releases[a].sourceKind) - this.releasePriority(releases[b].sourceKind),
+    );
+    for (const i of indexes) {
       const rel = releases[i];
+      if (this.releasePriority(rel.sourceKind) < 0) continue;
       if (excluded.has(rel.releaseId) || excluded.has(`src-${i}-${rel.releaseId}`)) continue;
       const releaseHint: PlayableSource["release"] = {
         candidate: rel.candidate,
