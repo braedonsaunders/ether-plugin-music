@@ -1629,7 +1629,12 @@ export class AlbumResolver {
     return { sources, ttlSec: 3600 };
   }
 
-  private resolveWebDAV(item: KindItem, webdav: WebDAVSource, normal: boolean, duplicate: boolean): PlayableSource[] {
+  private resolveWebDAV(
+    item: KindItem,
+    webdav: WebDAVSource,
+    normal: boolean,
+    duplicate: boolean,
+  ): PlayableSource[] {
     const albumId = String(item.parentId || item.hints?.albumId || "");
     if (!albumId) return [];
     let album = this.cache.get<CanonicalAlbum>(`album_v2:${albumId}`);
@@ -1657,12 +1662,9 @@ export class AlbumResolver {
           ...preScoreAlbumCandidate({ title: folder.title.replace(/-FTP$/i, "") }, album, pref),
         }))
         .filter((candidate) => candidate.accepted)
-        .sort(
-          (a, b) =>
-            b.score - a.score ||
-            sameRelease(a.folder).localeCompare(sameRelease(b.folder)) ||
-            Number(isDuplicate(a.folder)) - Number(isDuplicate(b.folder)),
-        );
+        .sort((a, b) => b.score - a.score ||
+          sameRelease(a.folder).localeCompare(sameRelease(b.folder)) ||
+          Number(isDuplicate(a.folder)) - Number(isDuplicate(b.folder)));
 
       const matches: Array<{ folder: Folder; source: PlayableSource; score: number }> = [];
       for (const { folder, score } of ranked.slice(0, 3)) {
@@ -1705,9 +1707,7 @@ export class AlbumResolver {
       searchBudget,
       true,
     );
-    return matchFolders(
-      webdav.foldersFromReleaseNames(candidates.flatMap((candidate) => (candidate.title ? [candidate.title] : []))),
-    );
+    return matchFolders(webdav.foldersFromReleaseNames(candidates.flatMap((candidate) => candidate.title ? [candidate.title] : [])));
   }
 
   /**
@@ -1720,7 +1720,7 @@ export class AlbumResolver {
     item: KindItem,
     excluded: Set<string>,
     emptyTtlSec: number,
-    hostRefused: Set<string> = new Set(),
+    hostRefused: Set<string> = new Set()
   ): KindResolveResponse {
     const hints = (item.hints || {}) as Record<string, unknown>;
     const recording = recordingOf(String(hints.isrc || ""));
@@ -1733,14 +1733,7 @@ export class AlbumResolver {
       const sources = this.buildTrackSources(item, releasesForItem(done.releases, item.id), excluded);
       if (sources.length > 0) return { sources, ttlSec: 3600 };
       if (excluded.size === 0) return { sources: [], ttlSec: emptyTtlSec };
-      const refusedAnswer = this.refusedCopiesAnswer(
-        item,
-        releasesForItem(done.releases, item.id),
-        excluded,
-        hostRefused,
-        `sq_v2:${recId}-`,
-        false,
-      );
+      const refusedAnswer = this.refusedCopiesAnswer(item, releasesForItem(done.releases, item.id), excluded, hostRefused, `sq_v2:${recId}-`, false);
       if (refusedAnswer) return refusedAnswer;
       this.cache.delete(this.releaseKey(albumCacheKey(recId)));
       this.cache.delete(this.releaseKey(`alb_rel_v6:${recId}`));
@@ -1749,8 +1742,7 @@ export class AlbumResolver {
     if (!plan) {
       const looked = this.catalog.recordingReleases(isrc);
       if (looked.status === "busy") return { pending: true, retryInMs: 1200, sources: [] };
-      const candidates =
-        looked.status === "ok" ? pickRecordingReleases(looked.releases, String(hints.albumTitle || "")) : [];
+      const candidates = looked.status === "ok" ? pickRecordingReleases(looked.releases, String(hints.albumTitle || "")) : [];
       if (candidates.length === 0) {
         return { sources: [], ttlSec: emptyTtlSec };
       }
@@ -1762,10 +1754,7 @@ export class AlbumResolver {
     if (!this.cache.get<CanonicalAlbum>(`album_v2:${synthId}`)) {
       this.cache.set(`album_v2:${synthId}`, this.recordingAlbum(synthId, item, cand), ALBUM_CACHE_TTL_MS);
     }
-    this.env.log(
-      "info",
-      `resolve-recording: ${recording} "${item.title}" try ${plan.idx + 1}/${plan.candidates.length} "${cand.artistName} - ${cand.title}" (${cand.releaseType})`,
-    );
+    this.env.log("info", `resolve-recording: ${recording} "${item.title}" try ${plan.idx + 1}/${plan.candidates.length} "${cand.artistName} - ${cand.title}" (${cand.releaseType})`);
     const step = this.stepResolveAlbum(synthId, item, excluded, RESOLVE_STEP_BUDGET_MS, true);
     if (!step.done) return { pending: true, retryInMs: step.retryInMs ?? 250, sources: [] };
     if (step.inconclusive) return { sources: [], ttlSec: 30 };
@@ -1806,7 +1795,7 @@ export class AlbumResolver {
     excluded: Set<string>,
     hostRefused: Set<string>,
     searchMemoPrefix: string,
-    readRecordingMemo = true,
+    readRecordingMemo = true
   ): KindResolveResponse | null {
     if (hostRefused.size === 0) return null;
     const hints = (item.hints || {}) as Record<string, unknown>;
@@ -1848,32 +1837,22 @@ export class AlbumResolver {
       const [, albumId] = key.split(":", 2);
       const album = this.cache.get<CanonicalAlbum>(`album_v2:${albumId}`);
       if (!album) continue;
-      if (
-        memo.candidates.some((cand) => {
-          if (excluded.has(candidateRefOf(cand))) return false;
-          const unconfirmedTorrent = !cand.cached && !isUsenetCandidate(cand) && !isPluginCandidate(cand);
-          if (unconfirmedTorrent && !cand.infoHash && !cand.magnet) return false;
-          const pre = preScoreAlbumCandidate(cand, album, this.settings.qualityPreference, {
-            allowUnconfirmedTorrent: unconfirmedTorrent,
-          });
-          return pre.accepted && (!unconfirmedTorrent || pre.score >= 45);
-        })
-      )
-        return true;
+      if (memo.candidates.some((cand) => {
+        if (excluded.has(candidateRefOf(cand))) return false;
+        const unconfirmedTorrent = !cand.cached && !isUsenetCandidate(cand) && !isPluginCandidate(cand);
+        if (unconfirmedTorrent && !cand.infoHash && !cand.magnet) return false;
+        const pre = preScoreAlbumCandidate(cand, album, this.settings.qualityPreference, {
+          allowUnconfirmedTorrent: unconfirmedTorrent,
+        });
+        return pre.accepted && (!unconfirmedTorrent || pre.score >= 45);
+      })) return true;
     }
     return false;
   }
 
   private rememberRecordingMiss(recId: string): void {
     const now = this.env.now();
-    const record: CachedAlbumResolution = {
-      albumId: recId,
-      resolvedAt: now,
-      expiresAt: now + NEGATIVE_UNMATCHED_CACHE_TTL_MS,
-      releases: [],
-      negative: true,
-      completedSearch: true,
-    };
+    const record: CachedAlbumResolution = { albumId: recId, resolvedAt: now, expiresAt: now + NEGATIVE_UNMATCHED_CACHE_TTL_MS, releases: [], negative: true, completedSearch: true };
     this.cache.set(this.releaseKey(albumCacheKey(recId)), record, NEGATIVE_UNMATCHED_CACHE_TTL_MS);
   }
 
@@ -1900,19 +1879,17 @@ export class AlbumResolver {
       coverXL: "",
       coverBig: "",
       curation: [],
-      tracks: [
-        {
-          id: item.id,
-          deezerTrackId: Number(hints.deezerTrackId) || 0,
-          title: item.title,
-          disc: 1,
-          trackNumber: 0,
-          durationSec: Number(hints.durationSec || item.fields?.duration || 0),
-          explicit: false,
-          isrc: String(hints.isrc || "") || undefined,
-          artistName: String(hints.trackArtistName || artistName),
-        },
-      ],
+      tracks: [{
+        id: item.id,
+        deezerTrackId: Number(hints.deezerTrackId) || 0,
+        title: item.title,
+        disc: 1,
+        trackNumber: 0,
+        durationSec: Number(hints.durationSec || item.fields?.duration || 0),
+        explicit: false,
+        isrc: String(hints.isrc || "") || undefined,
+        artistName: String(hints.trackArtistName || artistName),
+      }],
       recordingTarget: { releaseTrackCount: cand.trackCount },
     };
   }
@@ -1935,7 +1912,9 @@ export class AlbumResolver {
     const albumId = String(item.parentId || hints.albumId || "");
     if (!albumId) return { done: true, verifiedCount: 0 };
 
-    const excluded = new Set((Array.isArray(req.client?.exclude) ? req.client!.exclude : []).map((s) => String(s)));
+    const excluded = new Set(
+      (Array.isArray(req.client?.exclude) ? req.client!.exclude : []).map((s) => String(s))
+    );
 
     const existing = this.cachedAlbum(albumId);
     if (existing && (existing.negative || excluded.size === 0)) {
@@ -1957,11 +1936,8 @@ export class AlbumResolver {
   private canReuseResolution(cached: { negative?: boolean; completedSearch?: boolean; resolvedAt: number }): boolean {
     // Released hosts do not include the caller's purpose in the resolve payload.
     // Treat a fresh negative without search provenance as an advisory miss.
-    return (
-      !cached.negative ||
-      Boolean(cached.completedSearch) ||
-      this.env.now() - cached.resolvedAt >= UNCONFIRMED_NEGATIVE_GRACE_MS
-    );
+    return !cached.negative || Boolean(cached.completedSearch) ||
+      this.env.now() - cached.resolvedAt >= UNCONFIRMED_NEGATIVE_GRACE_MS;
   }
 
   private negativeResponseTtlSec(cached: { expiresAt: number }): number {
@@ -1976,7 +1952,7 @@ export class AlbumResolver {
     category: string,
     timeoutMs: number,
     interactive: boolean,
-    prioritize?: (cands: SourceCandidate[]) => SourceCandidate[],
+    prioritize?: (cands: SourceCandidate[]) => SourceCandidate[]
   ): {
     candidates: SourceCandidate[];
     rawCount: number;
@@ -2011,7 +1987,11 @@ export class AlbumResolver {
     }
 
     const reqAt = this.env.now();
-    this.cache.set<SearchQueryMemo>(memoKey, { status: "inflight", at: reqAt, rawCount: 0 }, SEARCH_DEDUP_WINDOW_MS);
+    this.cache.set<SearchQueryMemo>(
+      memoKey,
+      { status: "inflight", at: reqAt, rawCount: 0 },
+      SEARCH_DEDUP_WINDOW_MS
+    );
 
     try {
       const res = this.env.sources.resolve({
@@ -2033,14 +2013,8 @@ export class AlbumResolver {
       const compacted = ordered.slice(0, SEARCH_MEMO_MAX_CANDIDATES).map(compactCandidateForMemo);
       this.cache.set<SearchQueryMemo>(
         memoKey,
-        {
-          status: "done",
-          at: this.env.now(),
-          rawCount: list.length,
-          candidates: compacted,
-          incomplete: incomplete || undefined,
-        },
-        incomplete ? INCOMPLETE_MEMO_TTL_MS : SEARCH_DEDUP_WINDOW_MS,
+        { status: "done", at: this.env.now(), rawCount: list.length, candidates: compacted, incomplete: incomplete || undefined },
+        incomplete ? INCOMPLETE_MEMO_TTL_MS : SEARCH_DEDUP_WINDOW_MS
       );
       return {
         candidates: list,
@@ -2082,7 +2056,7 @@ export class AlbumResolver {
     item: KindItem,
     excluded: Set<string>,
     budgetMs: number,
-    allowUsenetCheck: boolean,
+    allowUsenetCheck: boolean
   ): { done: boolean; verifiedCount: number; retryInMs?: number; inconclusive?: boolean } {
     const startMs = this.env.now();
     const excludedSig = Array.from(excluded).sort().join("|");
@@ -2102,7 +2076,7 @@ export class AlbumResolver {
 
       this.env.log(
         "info",
-        `resolve-album: search ${album.id} "${album.artistName} - ${album.title}" (${album.year}, ${album.tracks.length} tracks)`,
+        `resolve-album: search ${album.id} "${album.artistName} - ${album.title}" (${album.year}, ${album.tracks.length} tracks)`
       );
       const searched = this.searchAndRankCandidates(album, excluded, startMs, budgetMs);
       if (searched.deferredInFlight) {
@@ -2199,16 +2173,15 @@ export class AlbumResolver {
         (v) =>
           !v.isArchiveFallback &&
           !v.isUnconfirmedDebridFallback &&
-          Object.keys(v.tracks).length >= stage.album.tracks.length,
+          Object.keys(v.tracks).length >= stage.album.tracks.length
       );
       const hasRemainingLossless =
         hasFullVerified &&
         stage.preRanked
           .slice(stage.nextIdx)
-          .some(
-            (x) =>
-              (isPlugin || !isPluginCandidate(x.cand)) &&
-              classifyReleaseQuality(x.cand.title || "", undefined, this.settings.qualityPreference).lossless,
+          .some((x) =>
+            (isPlugin || !isPluginCandidate(x.cand)) &&
+            classifyReleaseQuality(x.cand.title || "", undefined, this.settings.qualityPreference).lossless
           );
       if (
         (stage.verified.some((v) => this.isSatisfiedAlbumRelease(v, stage.album.tracks.length)) ||
@@ -2223,8 +2196,8 @@ export class AlbumResolver {
   }
 
   private hasFullOrdinaryRelease(stage: ResolveStage): boolean {
-    return stage.verified.some(
-      (release) => release.sourceKind !== "plugin" && Object.keys(release.tracks).length >= stage.album.tracks.length,
+    return stage.verified.some((release) =>
+      release.sourceKind !== "plugin" && Object.keys(release.tracks).length >= stage.album.tracks.length
     );
   }
 
@@ -2245,31 +2218,20 @@ export class AlbumResolver {
    * verdict. Ask again shortly while the budget lasts; after that answer nothing for now, still
    * without remembering a negative, so the next play searches afresh.
    */
-  private inconclusive(entityId: string): {
-    done: boolean;
-    verifiedCount: number;
-    retryInMs?: number;
-    inconclusive?: boolean;
-  } {
+  private inconclusive(entityId: string): { done: boolean; verifiedCount: number; retryInMs?: number; inconclusive?: boolean } {
     const key = this.releaseKey(`search_retry_v2:${entityId}`);
     const tries = (this.cache.get<number>(key) || 0) + 1;
     this.cache.set(key, tries, INCONCLUSIVE_WINDOW_MS);
     if (tries <= MAX_INCONCLUSIVE_SEARCHES) {
       return { done: false, verifiedCount: 0, retryInMs: 1000 };
     }
-    this.env.log(
-      "info",
-      `resolve: ${entityId} search still inconclusive after ${MAX_INCONCLUSIVE_SEARCHES} tries; not caching a negative`,
-    );
+    this.env.log("info", `resolve: ${entityId} search still inconclusive after ${MAX_INCONCLUSIVE_SEARCHES} tries; not caching a negative`);
     return { done: true, verifiedCount: 0, inconclusive: true };
   }
 
-  private finalizeAlbumResolution(
-    albumId: string,
-    stage: ResolveStage,
-  ): { done: boolean; verifiedCount: number; retryInMs?: number; inconclusive?: boolean } {
-    stage.verified.sort(
-      (a, b) => this.releasePriority(a.sourceKind) - this.releasePriority(b.sourceKind) || b.score - a.score,
+  private finalizeAlbumResolution(albumId: string, stage: ResolveStage): { done: boolean; verifiedCount: number; retryInMs?: number; inconclusive?: boolean } {
+    stage.verified.sort((a, b) =>
+      this.releasePriority(a.sourceKind) - this.releasePriority(b.sourceKind) || b.score - a.score
     );
     let finalReleases: VerifiedAlbumRelease[];
     if (stage.verified.length > 0) {
@@ -2292,7 +2254,10 @@ export class AlbumResolver {
     }
 
     const now = this.env.now();
-    const negTtlMs = (stage.rawCandidateCount || 0) > 0 ? NEGATIVE_UNMATCHED_CACHE_TTL_MS : NEGATIVE_EMPTY_CACHE_TTL_MS;
+    const negTtlMs =
+      (stage.rawCandidateCount || 0) > 0
+        ? NEGATIVE_UNMATCHED_CACHE_TTL_MS
+        : NEGATIVE_EMPTY_CACHE_TTL_MS;
     const ttlMs = finalReleases.length > 0 ? ALBUM_CACHE_TTL_MS : negTtlMs;
     const record: CachedAlbumResolution = {
       albumId,
@@ -2307,7 +2272,7 @@ export class AlbumResolver {
 
     this.env.log(
       "info",
-      `resolve-album: done ${albumId} verified=${finalReleases.length} labels=${finalReleases.map((v) => v.label).join(", ")}`,
+      `resolve-album: done ${albumId} verified=${finalReleases.length} labels=${finalReleases.map((v) => v.label).join(", ")}`
     );
     return { done: true, verifiedCount: finalReleases.length };
   }
@@ -2340,7 +2305,7 @@ export class AlbumResolver {
       title: albumTitle,
       releaseDate: "",
       year: Number(hints.year || item.year || 0),
-      releaseType: String(hints.releaseType || "album") as ReleaseType,
+      releaseType: (String(hints.releaseType || "album") as ReleaseType),
       genres: [],
       label: "",
       fans: 0,
@@ -2369,7 +2334,7 @@ export class AlbumResolver {
     album: CanonicalAlbum,
     excluded: Set<string>,
     startMs: number,
-    budgetMs: number,
+    budgetMs: number
   ): {
     ordered: Array<{ cand: SourceCandidate; score: number }>;
     rawCount: number;
@@ -2462,14 +2427,16 @@ export class AlbumResolver {
           break;
         }
       }
-      const timeoutMs = interactive ? (qi === 0 ? 2500 : Math.max(800, Math.min(1800, 3200 - elapsed))) : 5000;
+      const timeoutMs = interactive
+        ? (qi === 0 ? 2500 : Math.max(800, Math.min(1800, 3200 - elapsed)))
+        : 5000;
       const res = this.runMemoizedIndexerSearch(
         album.id,
         q,
         this.settings.newznabCategories,
         timeoutMs,
         interactive,
-        prioritizeForMemo,
+        prioritizeForMemo
       );
       if (res.deferredInFlight) {
         if (rawCandidates.every(isPluginCandidate)) {
@@ -2590,10 +2557,12 @@ export class AlbumResolver {
       ...usenetDedup.slice(0, MAX_USENET_PROBES),
       ...unconfirmedDebrid.slice(0, 4),
       ...pluginRanked.slice(0, MAX_PLUGIN_PROBES),
-    ].sort((a, b) => this.releasePriority(releaseSourceOf(a.cand)) - this.releasePriority(releaseSourceOf(b.cand)));
+    ].sort(
+      (a, b) => this.releasePriority(releaseSourceOf(a.cand)) - this.releasePriority(releaseSourceOf(b.cand)),
+    );
     this.env.log(
       "info",
-      `resolve-album: ${album.id} raw=${rawCandidates.length} debridChecked=${hashesToCheck.length} preRanked=${preRanked.length} debrid=${debridRanked.length} usenet=${usenetDedup.length} unconfirmedDebrid=${Math.min(4, unconfirmedDebrid.length)} plugin=${pluginRanked.length}`,
+      `resolve-album: ${album.id} raw=${rawCandidates.length} debridChecked=${hashesToCheck.length} preRanked=${preRanked.length} debrid=${debridRanked.length} usenet=${usenetDedup.length} unconfirmedDebrid=${Math.min(4, unconfirmedDebrid.length)} plugin=${pluginRanked.length}`
     );
     return { ordered, rawCount: totalRawFromIndexer, deferredInFlight: false, incomplete };
   }
@@ -2608,7 +2577,7 @@ export class AlbumResolver {
     cand: SourceCandidate,
     stage: ResolveStage,
     allowUsenetCheck: boolean,
-    startMs: number,
+    startMs: number
   ): "available" | "dead" | "unknown" | "defer" {
     if (!allowUsenetCheck || stage.usenetCheckDisabled || !cand.nzbUrl) return "unknown";
     const used = stage.usenetChecksUsed || 0;
@@ -2630,13 +2599,13 @@ export class AlbumResolver {
       if (!verdict.available) {
         this.env.log(
           "info",
-          `resolve-album: drop dead usenet ${albumId} "${(cand.title || "").slice(0, 60)}" reason=${verdict.reason || "unavailable"} missing=${verdict.missing}/${verdict.checked} cached=${Boolean(verdict.cached)} playbackFailed=${Boolean(verdict.playbackFailed)}`,
+          `resolve-album: drop dead usenet ${albumId} "${(cand.title || "").slice(0, 60)}" reason=${verdict.reason || "unavailable"} missing=${verdict.missing}/${verdict.checked} cached=${Boolean(verdict.cached)} playbackFailed=${Boolean(verdict.playbackFailed)}`
         );
         return "dead";
       }
       this.env.log(
         "info",
-        `resolve-album: usenet_check ok ${albumId} "${(cand.title || "").slice(0, 60)}" checked=${verdict.checked} missing=${verdict.missing} cached=${Boolean(verdict.cached)}`,
+        `resolve-album: usenet_check ok ${albumId} "${(cand.title || "").slice(0, 60)}" checked=${verdict.checked} missing=${verdict.missing} cached=${Boolean(verdict.cached)}`
       );
       return "available";
     } catch (err) {
@@ -2693,7 +2662,7 @@ export class AlbumResolver {
     cand: SourceCandidate,
     preScore: number,
     allowUsenetCheck: boolean,
-    startMs: number,
+    startMs: number
   ): boolean {
     const album = stage.album;
     const verified = stage.verified;
@@ -2708,16 +2677,11 @@ export class AlbumResolver {
     const files = listed.files;
     const isCached = listed.cached;
 
-    const needsAlbumFiles =
-      selfTitledNeedsFileMatch(
-        cand.title || "",
-        normalizeText(album.artistName),
-        normalizeText(coreReleaseTitle(album.title)),
-        album.year,
-      ) ||
-      preScoreAlbumCandidate(cand, album, this.settings.qualityPreference, {
-        allowUnconfirmedTorrent: true,
-      }).reasons.includes("subtitle omitted: check track files");
+    const needsAlbumFiles = selfTitledNeedsFileMatch(
+      cand.title || "", normalizeText(album.artistName), normalizeText(coreReleaseTitle(album.title)), album.year
+    ) || preScoreAlbumCandidate(cand, album, this.settings.qualityPreference, {
+      allowUnconfirmedTorrent: true,
+    }).reasons.includes("subtitle omitted: check track files");
     const isUsenet = isUsenetCandidate(cand);
     const isPlugin = isPluginCandidate(cand);
     if (!isUsenet && !isPlugin && !isCached) return false;
@@ -2758,16 +2722,18 @@ export class AlbumResolver {
     });
     const archiveFiles = files.filter((f) => isArchivePath(f.path));
     const expandedAudioFiles = files.flatMap((f) =>
-      Array.isArray(f.members) ? f.members.filter((m) => Boolean(m?.path && audioFormatOfPath(m.path))) : [],
+      Array.isArray(f.members)
+        ? f.members.filter((m) => Boolean(m?.path && audioFormatOfPath(m.path)))
+        : []
     );
     const totalMembers = files.reduce((n, f) => n + (Array.isArray(f.members) ? f.members.length : 0), 0);
     if (archiveFiles.length > 0) {
-      const archExts = Array.from(new Set(archiveFiles.map((f) => f.path.split(".").pop()?.toLowerCase() || ""))).join(
-        ",",
-      );
+      const archExts = Array.from(
+        new Set(archiveFiles.map((f) => f.path.split(".").pop()?.toLowerCase() || ""))
+      ).join(",");
       this.env.log(
         "debug",
-        `resolve-album: archive ${album.id} "${(cand.title || "").slice(0, 60)}" exts=${archExts} vols=${archiveFiles.length} members=${totalMembers} audioMembers=${expandedAudioFiles.length} matched=${match.matched} reason=${match.reason || "ok"}`,
+        `resolve-album: archive ${album.id} "${(cand.title || "").slice(0, 60)}" exts=${archExts} vols=${archiveFiles.length} members=${totalMembers} audioMembers=${expandedAudioFiles.length} matched=${match.matched} reason=${match.reason || "ok"}`
       );
     }
 
@@ -2783,13 +2749,7 @@ export class AlbumResolver {
           healthBonus = 8;
         }
       }
-      const srcTag = isUsenet
-        ? match.isArchive
-          ? "Usenet Archive"
-          : "Usenet"
-        : isPlugin
-          ? cand.indexer || "Source plugin"
-          : "Debrid";
+      const srcTag = isUsenet ? (match.isArchive ? "Usenet Archive" : "Usenet") : isPlugin ? (cand.indexer || "Source plugin") : "Debrid";
       const coverageBonus = match.partial ? 0 : 35;
       const archivePenalty = match.isArchive ? -3 : 0;
       verified.push({
@@ -2799,16 +2759,7 @@ export class AlbumResolver {
         codec: match.quality.codec,
         mime: match.quality.mime,
         label: `${match.quality.label} · ${srcTag}`,
-        score:
-          Math.round(
-            (preScore +
-              coverageBonus +
-              healthBonus +
-              archivePenalty +
-              match.averageConfidence * 40 +
-              match.quality.points * 0.5) *
-              10,
-          ) / 10,
+        score: Math.round((preScore + coverageBonus + healthBonus + archivePenalty + match.averageConfidence * 40 + match.quality.points * 0.5) * 10) / 10,
         candidate: isUsenet || isPlugin ? cand : { ...cand, cached: true },
         tracks: match.tracks,
       });
@@ -2831,7 +2782,7 @@ export class AlbumResolver {
     if (!isUsenet || archiveFiles.length === 0 || expandedCompleteListing) {
       this.env.log(
         "debug",
-        `resolve-album: reject ${album.id} [${isUsenet ? "usenet" : isPluginCandidate(cand) ? "plugin" : "debrid"}] "${(cand.title || "").slice(0, 60)}" files=${files.length} reason=${match.reason || "unmatched"}`,
+        `resolve-album: reject ${album.id} [${isUsenet ? "usenet" : isPluginCandidate(cand) ? "plugin" : "debrid"}] "${(cand.title || "").slice(0, 60)}" files=${files.length} reason=${match.reason || "unmatched"}`
       );
     }
 
@@ -2882,7 +2833,11 @@ export class AlbumResolver {
     return false;
   }
 
-  private buildTrackSources(item: KindItem, releases: VerifiedAlbumRelease[], excluded: Set<string>): PlayableSource[] {
+  private buildTrackSources(
+    item: KindItem,
+    releases: VerifiedAlbumRelease[],
+    excluded: Set<string>
+  ): PlayableSource[] {
     const hints = (item.hints || {}) as Record<string, unknown>;
     const durationSec = Number(hints.durationSec || item.fields?.duration || 0) || undefined;
     const sources: PlayableSource[] = [];
@@ -2928,7 +2883,7 @@ export class AlbumResolver {
         mime: trackMap.mime || rel.mime,
         // NZB release_files sizes are yEnc-encoded article sums (~2-3% larger than decoded
         // payload bytes), which would trip kindstream's exact-size digest check on Usenet.
-        size: rel.sourceKind === "usenet" ? undefined : trackMap.size > 0 ? trackMap.size : undefined,
+        size: rel.sourceKind === "usenet" ? undefined : (trackMap.size > 0 ? trackMap.size : undefined),
         durationSec,
         release: releaseHint,
       });
@@ -2945,7 +2900,9 @@ export class AlbumResolver {
   private resolveConcert(req: KindResolveRequest): KindResolveResponse {
     const item = req.item;
     const concertId = item.id;
-    const excluded = new Set((Array.isArray(req.client?.exclude) ? req.client!.exclude : []).map((s) => String(s)));
+    const excluded = new Set(
+      (Array.isArray(req.client?.exclude) ? req.client!.exclude : []).map((s) => String(s))
+    );
 
     const current = this.cache.get<CachedConcertResolution>(this.releaseKey(concertCacheKey(concertId)));
     let cached = current && this.canReuseResolution(current) ? current : null;
@@ -2991,7 +2948,9 @@ export class AlbumResolver {
   }
 
   private loadConcertTarget(concertId: string, item: KindItem): ConcertResolveTarget | null {
-    const curated = getCuratedConcertById(concertId) || this.cache.get<CuratedConcert>(`concert_meta_v1:${concertId}`);
+    const curated =
+      getCuratedConcertById(concertId) ||
+      this.cache.get<CuratedConcert>(`concert_meta_v1:${concertId}`);
     if (curated) {
       return {
         id: concertId,
@@ -3024,7 +2983,7 @@ export class AlbumResolver {
     concert: ConcertResolveTarget,
     excluded: Set<string>,
     startMs: number,
-    budgetMs: number,
+    budgetMs: number
   ): {
     ordered: Array<{ cand: SourceCandidate; score: number }>;
     rawCount: number;
@@ -3074,12 +3033,8 @@ export class AlbumResolver {
     const prioritizeForMemo = (cands: SourceCandidate[]): SourceCandidate[] => {
       if (cands.length <= SEARCH_MEMO_MAX_CANDIDATES) return cands;
       return [...cands].sort((a, b) => {
-        const pa = preScoreConcertCandidate(a, concert, this.settings.videoQualityPreference, {
-          allowUnconfirmedTorrent: true,
-        });
-        const pb = preScoreConcertCandidate(b, concert, this.settings.videoQualityPreference, {
-          allowUnconfirmedTorrent: true,
-        });
+        const pa = preScoreConcertCandidate(a, concert, this.settings.videoQualityPreference, { allowUnconfirmedTorrent: true });
+        const pb = preScoreConcertCandidate(b, concert, this.settings.videoQualityPreference, { allowUnconfirmedTorrent: true });
         if (pa.accepted !== pb.accepted) return pa.accepted ? -1 : 1;
         return pb.score - pa.score;
       });
@@ -3097,14 +3052,16 @@ export class AlbumResolver {
           break;
         }
       }
-      const timeoutMs = interactive ? (qi === 0 ? 2500 : Math.max(800, Math.min(1800, 3200 - elapsed))) : 5000;
+      const timeoutMs = interactive
+        ? (qi === 0 ? 2500 : Math.max(800, Math.min(1800, 3200 - elapsed)))
+        : 5000;
       const res = this.runMemoizedIndexerSearch(
         concert.id,
         q,
         this.settings.concertNewznabCategories,
         timeoutMs,
         interactive,
-        prioritizeForMemo,
+        prioritizeForMemo
       );
       if (res.deferredInFlight) {
         if (rawCandidates.length === 0) {
@@ -3219,7 +3176,7 @@ export class AlbumResolver {
     ].sort((a, b) => this.releasePriority(releaseSourceOf(a.cand)) - this.releasePriority(releaseSourceOf(b.cand)));
     this.env.log(
       "info",
-      `resolve-concert: ${concert.id} raw=${rawCandidates.length} debridChecked=${hashesToCheck.length} preRanked=${preRanked.length} debrid=${debridRanked.length} usenet=${usenetDedup.length} unconfirmedDebrid=${Math.min(4, unconfirmedDebrid.length)}`,
+      `resolve-concert: ${concert.id} raw=${rawCandidates.length} debridChecked=${hashesToCheck.length} preRanked=${preRanked.length} debrid=${debridRanked.length} usenet=${usenetDedup.length} unconfirmedDebrid=${Math.min(4, unconfirmedDebrid.length)}`
     );
     return { ordered, rawCount: totalRawFromIndexer, deferredInFlight: false, incomplete };
   }
@@ -3229,7 +3186,7 @@ export class AlbumResolver {
     item: KindItem,
     excluded: Set<string>,
     budgetMs: number,
-    allowUsenetCheck: boolean,
+    allowUsenetCheck: boolean
   ): { done: boolean; verifiedCount: number; retryInMs?: number; inconclusive?: boolean } {
     const startMs = this.env.now();
     const excludedSig = Array.from(excluded).sort().join("|");
@@ -3248,7 +3205,7 @@ export class AlbumResolver {
 
       this.env.log(
         "info",
-        `resolve-concert: search ${concert.id} "${concert.artistName} - ${concert.title}" (${concert.year})`,
+        `resolve-concert: search ${concert.id} "${concert.artistName} - ${concert.title}" (${concert.year})`
       );
       const searched = this.searchAndRankConcertCandidates(concert, excluded, startMs, budgetMs);
       if (searched.deferredInFlight) {
@@ -3315,7 +3272,7 @@ export class AlbumResolver {
           (v) =>
             !v.isArchiveFallback &&
             !v.isUnconfirmedDebridFallback &&
-            (v.qualityTier === "uhd" || v.qualityTier === "1080p"),
+            (v.qualityTier === "uhd" || v.qualityTier === "1080p")
         )
       ) {
         break;
@@ -3330,7 +3287,7 @@ export class AlbumResolver {
     cand: SourceCandidate,
     preScore: number,
     allowUsenetCheck: boolean,
-    startMs: number,
+    startMs: number
   ): boolean {
     const listed = this.listReleaseFiles(stage, cand);
     if (!listed) {
@@ -3371,7 +3328,7 @@ export class AlbumResolver {
           cand,
           stage as unknown as ResolveStage,
           allowUsenetCheck,
-          startMs,
+          startMs
         );
         if (health === "defer") return this.deferProbe(stage, listed);
         if (health === "dead") return false;
@@ -3398,7 +3355,9 @@ export class AlbumResolver {
     }
 
     const expandedHasVideo = files.some(
-      (f) => Array.isArray(f.members) && f.members.some((m) => Boolean(m?.path && videoFormatOfPath(m.path))),
+      (f) =>
+        Array.isArray(f.members) &&
+        f.members.some((m) => Boolean(m?.path && videoFormatOfPath(m.path)))
     );
     // Archive-packed Usenet fallback when NZB lists RAR volumes without expanded video members.
     if (
@@ -3413,10 +3372,10 @@ export class AlbumResolver {
         cand,
         stage as unknown as ResolveStage,
         allowUsenetCheck,
-        startMs,
+        startMs
       );
       if (health === "defer") return this.deferProbe(stage, listed);
-      if (health === "dead") return false;
+        if (health === "dead") return false;
       const healthBonus = health === "available" ? 8 : 0;
       const qual = classifyVideoQuality(cand.title || "", undefined, this.settings.videoQualityPreference);
       stage.archiveFallbacks.push({
@@ -3437,11 +3396,9 @@ export class AlbumResolver {
 
   private finalizeConcertResolution(
     concertId: string,
-    stage: ConcertResolveStage,
+    stage: ConcertResolveStage
   ): { done: boolean; verifiedCount: number; retryInMs?: number; inconclusive?: boolean } {
-    stage.verified.sort(
-      (a, b) => this.releasePriority(a.sourceKind) - this.releasePriority(b.sourceKind) || b.score - a.score,
-    );
+    stage.verified.sort((a, b) => this.releasePriority(a.sourceKind) - this.releasePriority(b.sourceKind) || b.score - a.score);
     let finalReleases: VerifiedConcertRelease[];
     if (stage.verified.length > 0) {
       finalReleases = stage.verified.slice(0, MAX_CACHED_RELEASES);
@@ -3459,7 +3416,10 @@ export class AlbumResolver {
     }
 
     const now = this.env.now();
-    const negTtlMs = (stage.rawCandidateCount || 0) > 0 ? NEGATIVE_UNMATCHED_CACHE_TTL_MS : NEGATIVE_EMPTY_CACHE_TTL_MS;
+    const negTtlMs =
+      (stage.rawCandidateCount || 0) > 0
+        ? NEGATIVE_UNMATCHED_CACHE_TTL_MS
+        : NEGATIVE_EMPTY_CACHE_TTL_MS;
     const ttlMs = finalReleases.length > 0 ? ALBUM_CACHE_TTL_MS : negTtlMs;
     const record: CachedConcertResolution = {
       concertId,
@@ -3474,7 +3434,7 @@ export class AlbumResolver {
 
     this.env.log(
       "info",
-      `resolve-concert: done ${concertId} verified=${finalReleases.length} labels=${finalReleases.map((v) => v.label).join(", ")}`,
+      `resolve-concert: done ${concertId} verified=${finalReleases.length} labels=${finalReleases.map((v) => v.label).join(", ")}`
     );
     return { done: true, verifiedCount: finalReleases.length };
   }
@@ -3482,7 +3442,7 @@ export class AlbumResolver {
   private buildConcertSources(
     item: KindItem,
     releases: VerifiedConcertRelease[],
-    excluded: Set<string>,
+    excluded: Set<string>
   ): PlayableSource[] {
     const hints = (item.hints || {}) as Record<string, unknown>;
     const durationSec = Number(hints.durationSec || item.fields?.duration || 0) || undefined;
@@ -3518,7 +3478,7 @@ export class AlbumResolver {
         label: rel.label,
         pattern: "release",
         mime: rel.mime || "video/x-matroska",
-        size: rel.sourceKind === "usenet" ? undefined : rel.size > 0 ? rel.size : undefined,
+        size: rel.sourceKind === "usenet" ? undefined : (rel.size > 0 ? rel.size : undefined),
         durationSec,
         release: releaseHint,
       });
@@ -3570,7 +3530,7 @@ export class AlbumResolver {
       const pre = preScoreAlbumCandidate(
         cand,
         { artistName, title: albumTitle, year, releaseType, durationSec },
-        this.settings.qualityPreference,
+        this.settings.qualityPreference
       );
       const normScore = pre.accepted ? Math.max(0.05, Math.min(1, pre.score / 115)) : 0.05;
       matches.push({
