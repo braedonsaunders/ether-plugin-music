@@ -185,6 +185,21 @@ export function createHandler(env?: HostEnv, subsonicHost?: () => import("./subs
         return { status: 200, body: catalog.search(query, limit) };
       }
 
+      // Older hosts stop at empty cursor pages. Their expansion job runner
+      // can continue an empty decade search without taking another job slot.
+      if (path === "/ether/job/expand-decade") {
+        const cursor = typeof body.continuation === "string"
+          ? body.continuation
+          : String(Number(body.cursor || 0) + 1);
+        const page = catalog.expand({ facet: "decade", value: String(body.value || ""), cursor });
+        return {
+          status: 200,
+          body: page.cursor
+            ? { items: page.items, continueInMs: 0, continuation: page.cursor }
+            : { items: page.items, done: true },
+        };
+      }
+
       // 4. On-demand facet expansion (genres, decades, featuredArtists)
       if (path === "/ether/v1/kinds/music/expand") {
         const expandReq: KindExpandRequest = {
@@ -196,7 +211,11 @@ export function createHandler(env?: HostEnv, subsonicHost?: () => import("./subs
           cursor: body.cursor ? String(body.cursor) : undefined,
         };
         try {
-          return { status: 200, body: catalog.expand(expandReq) };
+          const page = catalog.expand(expandReq);
+          if (expandReq.facet === "decade" && !page.items?.length && page.cursor) {
+            return { status: 200, body: { items: [], job: "/ether/job/expand-decade" } };
+          }
+          return { status: 200, body: page };
         } catch (err) {
           if (err instanceof Error && /catalogue unavailable/.test(err.message)) {
             // Not a complete answer: Ether keeps the expansion failed and tries again later.
