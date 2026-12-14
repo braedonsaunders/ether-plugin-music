@@ -92,7 +92,7 @@
             }
           ]
         },
-        "releaseSources": {
+        "playbackSourcesReleaseOrder": {
           "type": "array",
           "kind": "orderedList",
           "title": "$t:release_sources",

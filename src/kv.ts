@@ -159,7 +159,7 @@ export function readSettings(env: HostEnv, reqSettings?: Record<string, unknown>
   const enrichMusicBrainz = base?.enrichMusicBrainz !== false;
   return {
     playbackSources: readSourceOrder(base?.playbackSources, DEFAULT_PLAYBACK_SOURCES),
-    releaseSources: readSourceOrder(base?.releaseSources, DEFAULT_RELEASE_SOURCES),
+    releaseSources: readSourceOrder(base?.playbackSourcesReleaseOrder, DEFAULT_RELEASE_SOURCES),
     qobuzQuality: base?.qobuzQuality === "cd" || base?.qobuzQuality === "mp3" ? base.qobuzQuality : "best",
     qualityPreference,
     newznabCategories: cats,
