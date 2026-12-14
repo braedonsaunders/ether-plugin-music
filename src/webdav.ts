@@ -16,6 +16,14 @@ const SEARCH_FEED = "https://scene-ftp.com/api/rss/uploads";
 const FOLDER_TTL_MS = 60 * 60 * 1000;
 const SEARCH_TTL_MS = 10 * 60 * 1000;
 const SEARCH_LIMIT = 24;
+const FEED_RETRY_MS = 1_000;
+const FEED_BACKOFF_MS = [30_000, 60_000, 120_000, 300_000];
+
+interface FeedBackoff {
+  // Stage -1 schedules the immediate retry in Ether's next resolve slice.
+  stage: number;
+  retryAt: number;
+}
 const REQUEST_BUDGET_MS = 1800;
 
 interface Folder {
@@ -127,6 +135,25 @@ export class WebDAVSource {
   private readonly enabled;
   private readonly index;
   private deadline = 0;
+  feedLookupBackoff?: FeedBackoff;
+
+  private get feedBackoffKey(): string {
+    return this.scope + ":feed-backoff";
+  }
+
+  feedStatus(): { message: string; retryAt: number } | undefined {
+    if (!this.enabled || !this.username) return;
+    const state = this.cache.getStale<FeedBackoff>(this.feedBackoffKey);
+    if (!state) return;
+    const retryAt = Math.max(state.retryAt, this.env.now());
+    const time = new Date(retryAt);
+    const hour = String(time.getHours()).padStart(2, "0");
+    const minute = String(time.getMinutes()).padStart(2, "0");
+    return {
+      message: `Scene-FTP search unavailable (the site answered 503), retrying at ${hour}:${minute}`,
+      retryAt,
+    };
+  }
   private authorization = "";
 
   constructor(
@@ -149,6 +176,7 @@ export class WebDAVSource {
   }
 
   start(budgetMs?: number, checkConnection = false): boolean {
+    this.feedLookupBackoff = undefined;
     if (
       !this.enabled ||
       !this.share ||
@@ -253,16 +281,11 @@ export class WebDAVSource {
     this.env.log("info", reason);
   }
 
-  private fetch(
-    req: HttpFetchRequest,
-    expected: number,
-    searching = false,
-  ): string | undefined {
+  private request(req: HttpFetchRequest) {
     const remaining = this.deadline - this.env.now();
     if (remaining < 100) return;
-    let response;
     try {
-      response = this.env.http.fetch({
+      return this.env.http.fetch({
         ...req,
         headers: { ...req.headers, Authorization: this.authorization },
         timeoutMs: Math.min(900, remaining),
@@ -271,17 +294,23 @@ export class WebDAVSource {
       // The host logs denied permissions. Error messages can contain private addresses.
       return;
     }
+  }
+
+  private fetch(req: HttpFetchRequest, expected: number): string | undefined {
+    const response = this.request(req);
+    if (!response) return;
     if (response.status === expected) return response.body;
-    if (searching && response.status === 503) {
-      this.cache.set(this.scope + ":feed-unavailable", true, SEARCH_TTL_MS);
-    } else if (!searching && response.status === 404) {
-      return "";
-    } else if ([402, 403, 429].includes(response.status)) {
+    if (response.status === 404) return "";
+    this.noteAccessFailure(response.status);
+  }
+
+  private noteAccessFailure(status: number): void {
+    if ([402, 403, 429].includes(status)) {
       this.pause(
         "Scene-FTP refused access. Check its download allowance and connection limit.",
         SEARCH_TTL_MS,
       );
-    } else if (response.status === 401) {
+    } else if (status === 401) {
       this.pause(
         "Scene-FTP refused the sign-in. Check the username and password.",
         30_000,
@@ -295,7 +324,11 @@ export class WebDAVSource {
     const cached = this.cache.get<Folder[]>(key);
     if (cached) return cached;
 
-    if (this.cache.get(this.scope + ":feed-unavailable")) return [];
+    const backoff = this.cache.getStale<FeedBackoff>(this.feedBackoffKey);
+    if (backoff && backoff.retryAt > this.env.now()) {
+      this.feedLookupBackoff = backoff;
+      return [];
+    }
     const terms = [album.artistName, album.title]
       .map((part) => normalizeText(part) || part.trim())
       .filter(Boolean)
@@ -303,12 +336,23 @@ export class WebDAVSource {
     if (!terms) return [];
     const query =
       "?limit=" + SEARCH_LIMIT + "&filter=" + encodeURIComponent(terms);
-    const xml = this.fetch(
-      { url: this.feed.origin + this.feed.path + query },
-      200,
-      true,
-    );
-    if (!xml || !/<(?:[\w.-]+:)?rss\b/i.test(xml)) return [];
+    if (this.deadline - this.env.now() < 100) return [];
+    const response = this.request({ url: this.feed.origin + this.feed.path + query });
+    const xml = response?.body;
+    if (response?.status !== 200 || !xml || !/<(?:[\w.-]+:)?rss\b/i.test(xml)) {
+      if (response) this.noteAccessFailure(response.status);
+      if (response?.status === 503 || backoff) {
+        const stage = backoff
+          ? Math.min(backoff.stage + 1, FEED_BACKOFF_MS.length - 1)
+          : -1;
+        const delay = stage < 0 ? FEED_RETRY_MS : FEED_BACKOFF_MS[stage];
+        const state = { stage, retryAt: this.env.now() + delay };
+        this.cache.set(this.feedBackoffKey, state, delay);
+        this.feedLookupBackoff = state;
+      }
+      return [];
+    }
+    if (backoff) this.cache.delete(this.feedBackoffKey);
 
     const folders = new Map<string, Folder>();
     const root = this.share.path.replace(/\/?$/, "/");

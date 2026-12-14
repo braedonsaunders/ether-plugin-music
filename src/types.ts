@@ -207,6 +207,7 @@ export interface KindResolveRequest {
 }
 
 export interface KindResolveResponse {
+  reason?: string;
   pending?: boolean;
   retryInMs?: number;
   job?: string;

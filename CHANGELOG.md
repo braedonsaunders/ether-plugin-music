@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.4.9
+
+- Scene-FTP retries a temporary search failure after a second, then waits up to five minutes between attempts if the site is still down. Music can still play from folders it already knows about. Check the integration for the next retry time.
+- Match releases split across discs even when the music catalogue lists the tracks on one disc.
+- Keep Qobuz ahead of release searches when it is next in the playback order and Scene-FTP is unavailable.
+- Show plain labels for audio quality options and simplify the Scene-FTP settings.
+
 ## 0.4.8
 
 - Choose which playback sources Music uses and the order it tries them.

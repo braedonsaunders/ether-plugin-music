@@ -17,7 +17,7 @@ import { SUBSONIC_PREFIX, SubsonicAdapter, hostedSubsonicHost, setServerVersion 
 import { QobuzSource } from "./qobuz.ts";
 import { WebDAVSource } from "./webdav.ts";
 
-export const PLUGIN_VERSION = "0.4.8";
+export const PLUGIN_VERSION = "0.4.9";
 setServerVersion(PLUGIN_VERSION);
 
 function parseBody(req: EtherRequest): Record<string, any> {
@@ -65,7 +65,14 @@ export function createHandler(env?: HostEnv, subsonicHost?: () => import("./subs
         // Playback has under two seconds for Qobuz, too little to download the
         // player bundle. Health has five, so refresh missing credentials here.
         qobuz.warm();
-        return { status: 200, body: { ok: true, status: "ok", plugin: "ether.music", version: PLUGIN_VERSION } };
+        const feed = webdav.feedStatus();
+        return { status: 200, body: {
+          ok: true,
+          status: feed ? "attention" : "ok",
+          reason: feed?.message,
+          plugin: "ether.music",
+          version: PLUGIN_VERSION,
+        } };
       }
       if (path === "/ether/v1/setup/test-qobuz") {
         return { status: 200, body: qobuz.testConnection() };
@@ -242,8 +249,16 @@ export function createHandler(env?: HostEnv, subsonicHost?: () => import("./subs
         return { status: 200, body: resolver.resolve(resolveReq, deadlineBudgetMs(req.headers, host.now())) };
       }
 
-      if (path === "/ether/action/scene-ftp-status") {
-        return { status: 200, body: { status: webdav.connectionStatus() ?? null } };
+      if (path === "/ether/action/scene-ftp-status" || path === "/ether/v1/setup/test-scene-ftp") {
+        const feed = webdav.feedStatus();
+        if (feed) return { status: 200, body: { ok: false, status: 503, ...feed } };
+        const status = webdav.connectionStatus() ?? null;
+        const ok = status === 207;
+        return { status: 200, body: {
+          ok,
+          status,
+          message: ok ? "Connected to Scene-FTP" : "Could not connect to Scene-FTP. Check its sign-in and try again.",
+        } };
       }
 
       if (path === "/ether/scene-ftp-index" || path === "/ether/action/scene-ftp-index") {

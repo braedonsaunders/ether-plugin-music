@@ -43,7 +43,7 @@ function fixtureHost() {
   const sourceQueries: string[] = [];
   const options = {
     app: initialApp, seed: oldSeed, rejectApp: false, rejectSeed: false, rejectToken: false,
-    rejectDerivedToken: false, region: false, tier: false, outage: false, fileOverride: {},
+    rejectDerivedToken: false, region: false, tier: false, outage: false, sceneOutage: false, fileOverride: {},
   };
 
   const host: HostEnv = {
@@ -53,7 +53,7 @@ function fixtureHost() {
     kv: { get: (key) => kv.get(key) ?? null, put: (key, value) => { kv.set(key, value); },
       delete: (key) => { kv.delete(key); }, list: (prefix = "") => [...kv.keys()].filter((key) => key.startsWith(prefix)) },
     secret: {
-      get: (key) => secrets.get(key) || "",
+      get: (key) => options.sceneOutage && key === "webdavPassword" ? String(now) : secrets.get(key) || "",
       set: (key, value, ttl) => {
         if (value) {
           assert.ok(ttl > 0);
@@ -65,6 +65,7 @@ function fixtureHost() {
     http: { fetch: (request) => {
       calls.push(request);
       const url = new URL(request.url);
+      if (options.sceneOutage && url.hostname === "scene-ftp.com") return { status: 503, body: "" };
       if (url.hostname === "play.qobuz.com") {
         if (url.pathname === "/login") {
           return { status: 200, body: '<script defer src="/resources/1.2.3-b123/bundle.js"></script>' };
@@ -114,15 +115,17 @@ function fixtureHost() {
     } },
   };
   const handle = createHandler(host);
-  const resolve = (item = mono, exclude: string[] = []) => handle({
-    method: "POST", path: "/ether/v1/kinds/music/resolve", body: { item, client: { exclude } },
+  const resolve = (item = mono, exclude: string[] = [], source?: string) => handle({
+    method: "POST", path: "/ether/v1/kinds/music/resolve", body: { item, source, client: { exclude } },
   }).body as KindResolveResponse;
 
   const cacheFallback = (item = mono) => {
-    const release = (id: string) => ({
-      id, label: id, candidate: { title: id }, quality: { format: "flac" },
-      tracks: { [item.id]: { fileIndex: 0, filePath: "track.flac", size: 37000 } },
-      ...(id === "usenet" ? { nzbUrl: "https://indexer.invalid/test.nzb" } : { infoHash: "a".repeat(40) }),
+    const release = (id: "usenet" | "debrid") => ({
+      releaseId: id, sourceKind: id, label: id, mime: "audio/mpeg", qualityTier: "lossy",
+      candidate: id === "usenet"
+        ? { title: id, nzbUrl: "https://source.invalid/test.nzb" }
+        : { title: id, infoHash: "a".repeat(40), cached: true },
+      tracks: { [item.id]: { fileIndex: 0, file: "track.mp3", size: 3_700_000 } },
     });
     kv.set(albumCacheKey(item.parentId!), JSON.stringify({
       exp: now + 60_000,
@@ -132,7 +135,7 @@ function fixtureHost() {
   };
 
   return { handle, resolve, cacheFallback, settings, secrets, kv, calls, formats, sourceQueries, options,
-    bundleLoads: () => bundleLoads, advance: () => { now += 31_000; } };
+    bundleLoads: () => bundleLoads, advance: (ms = 31_000) => { now += ms; } };
 }
 
 test("matches a recorded ISRC and refuses the stereo version and ambiguous name matches", () => {
@@ -170,7 +173,7 @@ test("uses Qobuz before cached releases, signs each playback, and preserves exis
   const before = f.calls.length;
   const fallback = f.resolve(mono, ["qobuz"]).sources;
   assert.equal(f.calls.length, before);
-  assert.deepEqual(fallback.map((source) => source.label), ["usenet", "debrid"]);
+  assert.deepEqual(fallback.map((source) => source.label), ["debrid", "usenet"]);
   for (const patch of [{ region: true }, { region: false, outage: true }]) {
     Object.assign(f.options, patch);
     assert.deepEqual(f.resolve().sources, fallback);
@@ -178,6 +181,45 @@ test("uses Qobuz before cached releases, signs each playback, and preserves exis
   f.secrets.delete("qobuzToken");
   assert.deepEqual(f.resolve().sources, fallback);
   assert.deepEqual(f.sourceQueries, []);
+});
+
+test("Scene-FTP outage preserves Qobuz priority over a saved MP3 on a source-specific retry", () => {
+  const f = fixtureHost();
+  f.options.sceneOutage = true;
+  f.settings.webdavUsername = "fixture";
+  f.settings.playbackSources = ["webdav", "qobuz", "releases"];
+  f.cacheFallback();
+  f.kv.set("album_v2:al-1", JSON.stringify({
+    exp: 1_800_000_060_000,
+    v: { id: mono.parentId, artistName: "Fixture Artist", title: "Fixture Album", tracks: [{ id: mono.id }] },
+  }));
+
+  assert.equal(f.resolve(mono, [], "scene-ftp").retryInMs, 1000);
+  f.advance(1000);
+  const response = f.resolve(mono, [], "scene-ftp");
+  assert.equal(response.pending, undefined);
+  assert.equal(response.sources[0]?.id, "qobuz");
+  assert.match(response.reason ?? "", /Scene-FTP was skipped/);
+  assert.equal(f.resolve().sources[0]?.id, "qobuz");
+});
+
+test("matches a single-disc catalogue track to a verified UPC with two discs", () => {
+  const artist = "Fixture Artist";
+  const album = { id: "fixture", upc: "123456789012", title: "Fixture Album" };
+  const track = (id: number, disc: number, number: number, title: string, duration: number) => ({
+    id, title, duration, streamable: true, performer: { name: artist }, media_number: disc, track_number: number,
+  });
+  const candidates = [
+    track(1, 1, 1, "Opener", 240),
+    track(2, 1, 2, "Reprise", 180),
+    track(3, 2, 1, "Reprise", 120),
+  ];
+  const item: KindItem = {
+    id: "tr-fixture", level: "track", title: "Reprise",
+    hints: { artistName: artist, upc: album.upc, disc: 1, trackNumber: 3, durationSec: 120 },
+  };
+  assert.equal(matchTrack(candidates, item, album)?.id, 3);
+  assert.equal(matchTrack(candidates, { ...item, hints: { ...item.hints, disc: 3 } }, album), undefined);
 });
 
 test("requests the chosen format and only retries at lower quality for a subscription restriction", () => {

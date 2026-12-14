@@ -534,6 +534,7 @@ export interface ParsedTrackFilename {
   untitled?: boolean;
 }
 
+export const COMPACT_DISC_TRACK = /^([1-9])(\d{2,3})(?:\s*[-._)\]]+\s*|\s+)(.*)$/;
 /**
  * Parse disc number, track number, and song title from a release file path like:
  * - "CD1/01 - One More Time.flac"
@@ -541,7 +542,9 @@ export interface ParsedTrackFilename {
  * - "03. Daft Punk - Harder, Better, Faster, Stronger.mp3"
  * - "102 - Aerodynamic.flac" (only when multi-disc)
  */
-export function parseTrackFilename(filePath: string, totalDiscs = 1, inferLayout = true): ParsedTrackFilename {
+export function parseTrackFilename(
+  filePath: string, totalDiscs = 1, inferLayout = true, compactLayout = false,
+): ParsedTrackFilename {
   const normalized = String(filePath || "").replace(/\\/g, "/");
   const segments = normalized.split("/").filter(Boolean);
   const fileName = segments[segments.length - 1] || normalized;
@@ -564,14 +567,12 @@ export function parseTrackFilename(filePath: string, totalDiscs = 1, inferLayout
     disc = Number(m[1]);
     track = Number(m[2]);
     rest = m[3].trim();
-  } else if (totalDiscs > 1 && /^[1-9]\d{2}(?:\s*[-._)\]]+\s*|\s+)/.test(rest)) {
-    // Multi-disc compact 3-digit prefix like "101 - Title" or "205. Title".
-    m = rest.match(/^([1-9])(\d{2})(?:\s*[-._)\]]+\s*|\s+)(.*)$/);
-    if (m) {
-      disc = Number(m[1]);
-      track = Number(m[2]);
-      rest = m[3].trim();
-    }
+  } else if ((compactLayout || totalDiscs > 1) &&
+    (m = rest.match(COMPACT_DISC_TRACK)) &&
+    Number(m[2]) > 0 && (compactLayout || m[2].length === 2 || m[2].startsWith("0"))) {
+    disc = Number(m[1]);
+    track = Number(m[2]);
+    rest = m[3].trim();
   } else {
     // 3. Standard leading track number: "01 - Title", "01. Title", "1 Title", "(01) Title".
     m = rest.match(/^[\(\[]?\s*(\d{1,3})\s*[\)\]]?(?:\s*[-._]+\s*|\s+)(.*)$/);

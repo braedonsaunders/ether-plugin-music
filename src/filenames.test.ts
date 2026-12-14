@@ -63,6 +63,30 @@ test("disc-and-track numbers (101, 102, ...) on a one-disc album play every trac
   assert.deepEqual(matched(names), names);
 });
 
+test("compact multi-disc filenames map to single-disc catalogue order", () => {
+  const artistName = "Fixture Artist";
+  const title = "Fixture Album";
+  const titles = ["Alpha", "Echo", "Interlude", "Echo"];
+  const durations = [180, 130, 240, 310];
+  const album = {
+    ...discovery(), artistName, title,
+    tracks: titles.map((track, i) => ({
+      ...discovery().tracks[i], artistName, title: track, durationSec: durations[i],
+    })),
+  };
+
+  for (const prefixes of [["101", "102", "201", "202"], ["1001", "1002", "2001", "2002"]]) {
+    const ordered = prefixes.map((prefix, i) => ({
+      index: i, path: `${prefix}_${artistName.replace(/ /g, "_")}-${titles[i]}-grp.mp3`,
+      size: durations[i] * 32_000,
+    }));
+    const shuffled = [ordered[3], ordered[1], ordered[2], ordered[0]];
+    const result = matchAlbumReleaseFiles(album, "Fixture_Artist-Fixture_Album-MP3-2001-GRP-FTP", shuffled, "flac_preferred");
+    assert.equal(result.matched, true, result.reason);
+    assert.deepEqual(album.tracks.map((track) => result.tracks[track.id]?.file), ordered.map((file) => file.path));
+  }
+});
+
 test("number-only files do not confirm a self-titled album", () => {
   const album = { ...discovery(), title: "Daft Punk" };
   const names = ["Track01.flac", "Track02.flac", "Track03.flac", "Track04.flac"];

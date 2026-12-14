@@ -44,6 +44,7 @@ import {
   normalizeSeriesNumbers,
   seriesNumbers,
   parseTrackFilename,
+  COMPACT_DISC_TRACK,
   sharedNamePrefix,
   stripEditionSuffix,
   stripFeaturing,
@@ -820,16 +821,17 @@ export function matchAlbumReleaseFiles(
   const exactAlbum = exactTitle(album.title);
   const artistPrefix = exactTitle(album.artistName);
   const knownPrefix = exactPrefix === artistPrefix || exactPrefix === `${artistPrefix} ${exactAlbum}`;
-  const hasNumber = (base: string) => /^\d{1,3}(?:\s*[-._)\]]+\s*|\s+)/.test(base);
+  const hasNumber = (base: string) => /^\d{1,4}(?:\s*[-._)\]]+\s*|\s+)/.test(base);
   const useSharedPrefix = Boolean(sharedPrefix) && (!opts?.allowPartial || knownPrefix) && trimmedBases.every(hasNumber);
   const bases = useSharedPrefix ? trimmedBases : pathParts.map((p) => p.base);
-  const compactDiscTrack =
-    audioFiles.length >= 2 && bases.every((base) => /^1(?:0[1-9]|[1-9]\d)(?:\s*[-._)\]]+\s*|\s+)/.test(base));
-  const parseDiscs = compactDiscTrack ? Math.max(2, album.discCount) : album.discCount;
+  const compactPositions = bases.map((base) => base.match(COMPACT_DISC_TRACK));
+  const discStarts = new Set(compactPositions.filter((part) => part && Number(part[2]) === 1).map((part) => part![1]));
+  const compactDiscTrack = compactPositions.length > 1 &&
+    compactPositions.every((part) => part && Number(part[2]) > 0 && discStarts.has(part[1]));
 
   const parsedFiles = audioFiles.map((af, idx) => {
     const pp = pathParts[idx];
-    const parsed = parseTrackFilename(pp.dir + bases[idx] + pp.ext, parseDiscs, !opts?.allowPartial);
+    const parsed = parseTrackFilename(pp.dir + bases[idx] + pp.ext, album.discCount, !opts?.allowPartial, compactDiscTrack);
     // If an archive member has no disc directory/prefix of its own (e.g. "01 - Track.flac" inside "CD2.rar"),
     // infer the disc number from the parent archive volume filename for scoring only — never mutate af.file.path.
     if (af.file.isArchiveMember && parsed.disc === null && af.file.archivePath) {
@@ -867,6 +869,22 @@ export function matchAlbumReleaseFiles(
       parsedFiles[fi].parsed.track = pos + 1;
     });
   }
+  // A complete, numbered multi-disc rip can be listed as one disc by the catalogue.
+  const flattened = new Map<number, number>();
+  if (album.discCount <= 1 && parsedFiles.length === canonicalCount &&
+    parsedFiles.every(({ parsed }) => parsed.disc !== null && parsed.track !== null) &&
+    parsedFiles.some(({ parsed }) => parsed.disc! > 1)) {
+    const order = parsedFiles.map(({ parsed }, index) => ({
+      disc: parsed.disc!, track: parsed.track!, index,
+    })).sort((a, b) => a.disc - b.disc || a.track - b.track);
+    if (order.every(({ disc, track }, i) => {
+      const previous = order[i - 1];
+      return previous?.disc === disc ? track === previous.track + 1 : track === 1;
+    })) {
+      order.forEach(({ index }, i) => flattened.set(index, i + 1));
+    }
+  }
+
   // Untagged rips ("Track01.flac") carry nothing but a number: trust it only when the release
   // has exactly the album's track count, so the numbers line up one to one.
   const numberOnlyRelease =
@@ -893,7 +911,7 @@ export function matchAlbumReleaseFiles(
   });
 
   // Compute pairwise match scores between every canonical track and every audio file.
-  type Pair = { trackIdx: number; fileIdx: number; score: number };
+  type Pair = { trackIdx: number; fileIdx: number; score: number; titleSim: number; sizeDistance: number };
   const pairs: Pair[] = [];
 
   for (let ti = 0; ti < preparedTracks.length; ti++) {
@@ -930,10 +948,11 @@ export function matchAlbumReleaseFiles(
       // 2. Disc + track number alignment (0..0.35)
       const fileDisc = pf.parsed.disc ?? 1;
       const discMatches = album.discCount <= 1 || pf.parsed.disc === null || fileDisc === tr.disc;
-      const trackNumMatches = pf.parsed.track !== null && pf.parsed.track === tr.trackNumber;
-      const flatIndexMatches = pf.parsed.track !== null && pf.parsed.track === ti + 1;
+      const fileTrack = flattened.get(fi) ?? pf.parsed.track;
+      const trackNumMatches = fileTrack !== null && fileTrack === tr.trackNumber;
+      const flatIndexMatches = fileTrack !== null && fileTrack === ti + 1;
 
-      if (discMatches && trackNumMatches) {
+      if (flattened.size ? flatIndexMatches : discMatches && trackNumMatches) {
         score += 0.35;
       } else if (album.discCount > 1 && pf.parsed.disc === null && flatIndexMatches) {
         // Multi-disc release numbered sequentially 01..24 in one folder.
@@ -955,9 +974,11 @@ export function matchAlbumReleaseFiles(
       }
 
       // 3. Duration vs file byte size sanity (0..0.10)
+      let sizeDistance = 0;
       if (tr.durationSec > 15 && pf.file.size > 0) {
         const approxBytes = (tr.durationSec * pf.fmt.typicalKbps * 1000) / 8;
         const sizeRatio = pf.file.size / approxBytes;
+        if (flattened.size) sizeDistance = Math.abs(Math.log(sizeRatio));
         if (sizeRatio >= 0.25 && sizeRatio <= 3.5) {
           score += 0.10;
         } else if (sizeRatio < 0.08 || sizeRatio > 8.0) {
@@ -967,12 +988,13 @@ export function matchAlbumReleaseFiles(
         score += 0.05;
       }
 
-      pairs.push({ trackIdx: ti, fileIdx: fi, score });
+      pairs.push({ trackIdx: ti, fileIdx: fi, score, titleSim, sizeDistance });
     }
   }
 
   // Unique 1-to-1 greedy optimal assignment by highest confidence pair.
-  pairs.sort((a, b) => b.score - a.score);
+  pairs.sort((a, b) => b.score - a.score ||
+    (flattened.size ? b.titleSim - a.titleSim || a.sizeDistance - b.sizeDistance : 0));
   const usedTracks = new Set<number>();
   const usedFiles = new Set<number>();
   const mapping: Record<string, TrackFileMapping> = {};
@@ -1532,18 +1554,32 @@ export class AlbumResolver {
     if (skipWebDAV && hostRefused.has(WebDAVSource.id)) this.webdav?.noteRefusedPlayback();
     if (skipDuplicate && hostRefused.has(WebDAVSource.duplicateId)) this.webdav?.noteRefusedPlayback();
 
-    // Source-specific requests continue to try the named source first, with
-    // release search as a fallback when that source has no matching copy.
+    // Scene-FTP can be retried explicitly when Ether opens a saved source ID.
+    // Preserve the configured order of its fallbacks, including Qobuz.
     const requestedDirect =
       req.source === "qobuz"
         ? "qobuz"
         : req.source === WebDAVSource.id || req.source === WebDAVSource.duplicateId
           ? "webdav"
           : undefined;
-    const order = requestedDirect
-      ? ([requestedDirect, "releases"] as const).filter((source) => configured.includes(source))
-      : configured;
+    const order = requestedDirect === "webdav"
+      ? (["webdav", ...configured.filter((source) => source !== "webdav")] as const)
+        .filter((source) => configured.includes(source))
+      : requestedDirect === "qobuz"
+        ? (["qobuz", "releases"] as const).filter((source) => configured.includes(source))
+        : configured;
     let empty: KindResolveResponse = { sources: [] };
+    let sceneRetryAt: number | undefined;
+    const sceneSkipReason = "Scene-FTP was skipped because its search is temporarily unavailable.";
+    const withSceneSkip = (response: KindResolveResponse): KindResolveResponse => {
+      if (sceneRetryAt === undefined) return response;
+      const ttlSec = Math.max(1, Math.ceil((sceneRetryAt - this.env.now()) / 1000));
+      return {
+        ...response,
+        reason: sceneSkipReason,
+        ttlSec: response.ttlSec ? Math.min(response.ttlSec, ttlSec) : ttlSec,
+      };
+    };
     for (const source of order) {
       if (source === "webdav") {
         const normal = !skipWebDAV && (!req.source || req.source === WebDAVSource.id);
@@ -1552,19 +1588,28 @@ export class AlbumResolver {
           this.webdav.requestIndex();
           const sources = this.resolveWebDAV(item, this.webdav, normal, duplicate);
           if (sources.length) return { sources, ttlSec: 60 };
+          const backoff = this.webdav.feedLookupBackoff;
+          if (backoff?.stage === -1) {
+            return { pending: true, retryInMs: Math.max(1, backoff.retryAt - this.env.now()), sources: [] };
+          }
+          if (backoff) {
+            sceneRetryAt = backoff.retryAt;
+            this.env.log("info", sceneSkipReason, item.id);
+          }
         }
       } else if (source === "qobuz") {
-        if (!skipQobuz && item.level === "track" && (!req.source || req.source === "qobuz")) {
+        if (!skipQobuz && item.level === "track" &&
+          (!req.source || req.source === "qobuz" || requestedDirect === "webdav")) {
           const match = this.qobuz?.resolve(item, this.settings.qobuzQuality ?? "best");
-          if (match) return { sources: [match] };
+          if (match) return withSceneSkip({ sources: [match] });
         }
       } else if (this.releaseSources.length) {
         const response = this.resolveTrackReleases(item, excluded, hostRefused);
-        if (response.pending || response.sources.length || req.source) return response;
+        if (response.pending || response.sources.length || req.source) return withSceneSkip(response);
         empty = response;
       }
     }
-    return empty;
+    return withSceneSkip(empty);
   }
 
   private resolveTrackReleases(

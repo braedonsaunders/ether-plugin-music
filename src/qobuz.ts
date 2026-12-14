@@ -184,6 +184,23 @@ export function matchTrack(candidates: Track[], item: KindItem, album?: Album): 
     return sameRelease || exact[0];
   }
 
+  const sameAlbum = Boolean(album && barcode && upc(album.upc) === barcode);
+  const disc = Number(item.hints?.disc ?? item.fields?.disc);
+  const number = Number(item.hints?.trackNumber);
+  const positions = new Map<number, number>();
+  if (sameAlbum && disc === 1 && candidates.some((track) => Number(track.media_number) > 1)) {
+    const sorted = [...candidates].sort((a, b) =>
+      Number(a.media_number) - Number(b.media_number) || Number(a.track_number) - Number(b.track_number));
+    if (sorted.every((track, i) => {
+      const previous = sorted[i - 1];
+      return Number(track.media_number) >= 1 && (previous?.media_number === track.media_number
+        ? track.track_number === Number(previous?.track_number) + 1
+        : track.track_number === 1);
+    })) {
+      sorted.forEach((track, i) => positions.set(track.id, i + 1));
+    }
+  }
+
   const strict = playable.filter((track) => {
     const release = track.album || album;
     const remoteCode = isrc(track.isrc);
@@ -192,10 +209,9 @@ export function matchTrack(candidates: Track[], item: KindItem, album?: Album): 
     if (!artist || folded(track.performer?.name) !== artist) return false;
     if (typeof item.fields?.explicit === "boolean" && typeof track.parental_warning === "boolean" &&
       item.fields.explicit !== track.parental_warning) return false;
-    if (album && barcode && upc(album.upc) === barcode) {
-      const number = Number(item.hints?.trackNumber);
-      const disc = Number(item.hints?.disc ?? item.fields?.disc);
-      return number > 0 && disc > 0 && track.track_number === number && track.media_number === disc;
+    if (sameAlbum) {
+      if (number > 0 && disc > 0 && track.track_number === number && track.media_number === disc) return true;
+      return positions.get(track.id) === number;
     }
     return Boolean(release && albumTitle && (folded(release.title) === folded(albumTitle) ||
       titleMatches(release.title || "", release.version, albumTitle)));
@@ -356,7 +372,6 @@ export class QobuzSource {
   private track(item: KindItem, app: AppCredentials, token: string): Track | undefined {
     const barcode = upc(item.hints?.upc || item.fields?.upc);
     const code = trackIsrc(item);
-    let albumMatch: Track | undefined;
     if (barcode) {
       try {
         // Qobuz often uses the release UPC as its album ID, including its leading zeroes.
@@ -364,8 +379,10 @@ export class QobuzSource {
           album_id: text(item.hints?.upc || item.fields?.upc), limit: 100,
         });
         if (album.streamable !== false && upc(album.upc) === barcode && Array.isArray(album.tracks?.items)) {
-          albumMatch = matchTrack(album.tracks.items, item, album);
-          if (albumMatch && (!code || isrc(albumMatch.isrc) === code)) return albumMatch;
+          // A unique same-release match has already passed title, artist, duration,
+          // position and any available ISRC check. Leave time to request its stream.
+          const match = matchTrack(album.tracks.items, item, album);
+          if (match) return match;
         }
       } catch (error) {
         if (!(error instanceof ApiError) || error.refreshable || ![400, 404].includes(error.status)) throw error;
@@ -374,7 +391,6 @@ export class QobuzSource {
     const searches = [code, [item.hints?.trackArtistName || item.fields?.artistName || item.hints?.artistName, item.title]
       .map(text).filter(Boolean).join(" ")].filter(Boolean);
     for (const term of searches) {
-      if (term !== code && albumMatch) return albumMatch;
       const result = this.api<{ tracks?: { items?: Track[] } }>("track/search", app, token, { query: term, limit: 30 });
       const tracks = result?.tracks?.items;
       if (!Array.isArray(tracks)) continue;
@@ -383,7 +399,6 @@ export class QobuzSource {
       const match = matchTrack(matches, item);
       if (match) return match;
     }
-    return albumMatch;
   }
 
   private file(track: Track, app: AppCredentials, token: string, format: number): FileUrl {
@@ -407,7 +422,10 @@ export class QobuzSource {
     try {
       return this.withAccount((app, token) => {
         const track = this.track(item, app, token);
-        if (!track) return;
+        if (!track) {
+          this.env.log("debug", "Qobuz found no playable match for the track.", item.id);
+          return;
+        }
         for (const format of FORMATS[quality]) {
           let file: FileUrl;
           try {
@@ -444,6 +462,7 @@ export class QobuzSource {
       });
     } catch (error) {
       rethrowHostFault(error);
+      this.env.log("debug", "Qobuz could not complete the track lookup.", item.id);
     }
   }
 }

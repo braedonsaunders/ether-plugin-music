@@ -1,7 +1,7 @@
 {
   "id": "ether.music",
   "name": "Music",
-  "version": "0.4.8",
+  "version": "0.4.9",
   "description": "Curated music discovery, live catalogue search across artists, albums, tracks and video concerts, playback through Scene-FTP, your Ether indexers and debrid sources, and a Subsonic / OpenSubsonic server for Symfonium, Feishin, Amperfy, Substreamer and other Subsonic apps.",
   "ether": {
     "protocol": 1,
@@ -134,7 +134,13 @@
             "lossless_only",
             "high_bitrate"
           ],
-          "default": "flac_preferred"
+          "default": "flac_preferred",
+          "kind": "select",
+          "options": [
+            { "value": "flac_preferred", "label": "Prefer FLAC" },
+            { "value": "lossless_only", "label": "Lossless only" },
+            { "value": "high_bitrate", "label": "Prefer high bitrate" }
+          ]
         },
         "newznabCategories": {
           "type": "string",
@@ -937,7 +943,6 @@
           "key": "scene-ftp",
           "role": "source",
           "label": "$t:scene_ftp_name",
-          "description": "$t:scene_ftp_description",
           "mediaKinds": [
             "music"
           ],
@@ -949,7 +954,8 @@
             "webdavUsername",
             "webdavPassword",
             "webdavConnections"
-          ]
+          ],
+          "testRoute": "/ether/v1/setup/test-scene-ftp"
         },
         {
           "key": "qobuz",

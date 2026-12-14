@@ -10,6 +10,7 @@ import type {
   ReleaseMember,
 } from "./types.ts";
 import { KVCache, isHostFaultOrAbort } from "./kv.ts";
+import { WebDAVSource } from "./webdav.ts";
 import { createHandler } from "./index.ts";
 import { DeezerClient } from "./deezer.ts";
 import { MusicBrainzClient } from "./musicbrainz.ts";
@@ -103,6 +104,66 @@ function sampleDiscoveryAlbum(): CanonicalAlbum {
     ],
   };
 }
+
+test("Scene-FTP retries once, backs off progressively, and keeps cached folders", () => {
+  const settings = { webdavUsername: "fixture", playbackSources: ["webdav"] };
+  const { env } = makeFakeHost({ settings });
+  let now = env.now();
+  env.now = () => now;
+  env.secret = { get: () => String(now), set: () => {} };
+  const album = sampleDiscoveryAlbum();
+  const cachedAlbum = { ...album, id: "al-1" };
+  const cache = new KVCache(env);
+  let requests = 0;
+  let status = 200;
+  env.http.fetch = () => {
+    requests++;
+    return {
+      status,
+      body: '<rss><item><path>/music/Daft_Punk-Discovery-CD-FLAC-2001-GRP/</path></item></rss>',
+    };
+  };
+  const webdav = new WebDAVSource(env, cache, settings);
+  assert.ok(webdav.start());
+  assert.equal(webdav.folders(cachedAlbum).length, 1);
+  cache.set(`album_v2:${album.id}`, album, 3_600_000);
+  const handle = createHandler(env);
+  const resolve = () => handle({
+    method: "POST", path: "/ether/v1/kinds/music/resolve",
+    body: { item: trackItemFor(album, 0) },
+  }).body as { pending?: boolean; retryInMs?: number; ttlSec?: number; reason?: string };
+
+  status = 503;
+  assert.equal(resolve().retryInMs, 1_000);
+  assert.equal(resolve().pending, true);
+  assert.equal(requests, 2);
+  now += 1_000;
+  for (const [i, delay] of [30, 60, 120, 300, 300].entries()) {
+    const skipped = resolve();
+    assert.equal(skipped.ttlSec, delay);
+    assert.match(skipped.reason ?? "", /Scene-FTP was skipped/);
+    const health = handle({ method: "GET", path: "/ether/v1/setup/test-scene-ftp" }).body as {
+      message: string; retryAt: number;
+    };
+    assert.match(health.message, /site answered 503.*retrying at \d{2}:\d{2}/);
+    assert.equal(health.retryAt, now + delay * 1_000);
+    const freshSource = new WebDAVSource(env, new KVCache(env), settings);
+    assert.ok(freshSource.start());
+    assert.equal(freshSource.folders(cachedAlbum).length, 1);
+    assert.equal(resolve().ttlSec, delay);
+    assert.equal(requests, 3 + i);
+    now += delay * 1_000;
+  }
+
+  status = 200;
+  const recovered = new WebDAVSource(env, new KVCache(env), settings);
+  assert.ok(recovered.start());
+  assert.equal(recovered.folders(album).length, 1);
+  assert.equal(recovered.feedStatus(), undefined);
+  status = 503;
+  assert.equal(recovered.folders({ ...album, id: "al-2" }).length, 0);
+  assert.equal(recovered.feedLookupBackoff?.retryAt, now + 1_000);
+});
 
 function trackItemFor(album: CanonicalAlbum, trackIdx: number): KindItem {
   const tr = album.tracks[trackIdx];

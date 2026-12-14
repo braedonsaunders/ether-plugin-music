@@ -4,7 +4,6 @@
   "scene_ftp_username": "Username",
   "scene_ftp_password": "Password",
   "scene_ftp_connections": "Connections",
-  "scene_ftp_description": "Play music from Scene-FTP first when it has a matching track.",
   "playback_sources": "Playback sources",
   "playback_sources_help": "Music tries these sources from top to bottom. Remove a source to turn it off. Release search also finds concert videos.",
   "playback_source_qobuz": "Qobuz",
