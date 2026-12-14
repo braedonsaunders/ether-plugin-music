@@ -47,7 +47,8 @@
         "qobuzToken",
         "qobuzApp",
         "qobuzSession",
-        "webdavPassword"
+        "webdavPassword",
+        "webdavSearchSession"
       ]
     },
     "settings": {

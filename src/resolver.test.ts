@@ -106,6 +106,24 @@ function sampleDiscoveryAlbum(): CanonicalAlbum {
   };
 }
 
+function withFakeSceneLogin(env: HostEnv) {
+  const stored = new Map<string, string>();
+  const fetch = env.http.fetch;
+  env.secret = {
+    get: (key) => key === "webdavPassword" ? String(env.now()) : stored.get(key) ?? "",
+    set: (key, value) => { stored.set(key, value); },
+  };
+  env.http.fetch = (request) => {
+    if (request.url.endsWith("/api/auth/login")) {
+      return { status: 200, headers: { "Set-Cookie": "mock_session=fixture; Path=/" }, body: '{"success":true}' };
+    }
+    if (request.url.endsWith("/api/auth/session")) {
+      return { status: 200, body: '{"authenticated":true}' };
+    }
+    return fetch(request);
+  };
+}
+
 test("Scene-FTP retries once, backs off progressively, and keeps cached folders", () => {
   const settings = { webdavUsername: "fixture", playbackSources: ["webdav"] };
   const { env } = makeFakeHost({ settings });
@@ -124,6 +142,7 @@ test("Scene-FTP retries once, backs off progressively, and keeps cached folders"
       body: JSON.stringify({ r: [{ t: "d", n: "/media/MUSIC/LOSSLESS/Daft_Punk-Discovery-CD-FLAC-2001-GRP" }] }),
     };
   };
+  withFakeSceneLogin(env);
   const webdav = new WebDAVSource(env, cache, settings);
   assert.ok(webdav.start());
   assert.equal(webdav.folders(cachedAlbum).length, 1);
@@ -204,6 +223,7 @@ test("Scene-FTP skips stale search paths and plays only exact hrefs from the rel
       `<response><href>${href}</href><getcontentlength>5000000</getcontentlength></response>`).join("")}</multistatus>` };
   };
 
+  withFakeSceneLogin(env);
   const cache = new KVCache(env);
   cache.set(`album_v2:${album.id}`, album, 3_600_000);
   const handle = createHandler(env);
@@ -239,18 +259,116 @@ test("Scene-FTP discovers old cached DAV folders during a search outage", () => 
   ], 1);
   cache.set(`album_v2:${album.id}`, album, 3_600_000);
   const calls: string[] = [];
-  env.http.fetch = ({ url }) => {
+  env.http.fetch = ({ url, method }) => {
     calls.push(url);
     if (url.startsWith(origin + "/api/search?")) return { status: 503, body: "" };
     assert.equal(url, origin + folder);
+    if (method === "HEAD") return { status: 200, body: "" };
     return { status: 207, body: `<multistatus>${album.tracks.map((track) =>
       `<response><href>${folder}${track.trackNumber}_${encodeURIComponent(track.title)}.mp3</href><getcontentlength>5000000</getcontentlength></response>`).join("")}</multistatus>` };
   };
+  withFakeSceneLogin(env);
   const result = createHandler(env)({
     method: "POST", path: "/ether/v1/kinds/music/resolve", body: { item: trackItemFor(album, 0) },
   }).body as { sources: Array<{ url: string }> };
   assert.equal(result.sources[0]?.url, origin + folder + "1_One%20More%20Time.mp3");
-  assert.deepEqual(calls.slice(1), [origin + folder]);
+  assert.deepEqual(calls.slice(1), [origin + folder, origin + folder]);
+});
+
+test("Scene-FTP reuses confirmed sessions and backs off failed sign-ins", () => {
+  const settings = { webdavUsername: "fixture", playbackSources: ["webdav"] };
+  const { env, kvMap } = makeFakeHost({ settings });
+  let now = env.now();
+  env.now = () => now;
+  const secrets = new Map<string, string>();
+  env.secret = {
+    get: (key) => key === "webdavPassword" ? String(1) : secrets.get(key) ?? "",
+    set: (key, value) => { secrets.set(key, value); },
+  };
+  const album = sampleDiscoveryAlbum();
+  let logins = 0;
+  let confirmations = 0;
+  let searches = 0;
+  let rejectCookie = false;
+  let rejectLogin = false;
+  env.http.fetch = (req) => {
+    const path = new URL(req.url).pathname;
+    assert.equal(Boolean(req.headers?.Authorization), false);
+    if (path === "/api/auth/login") {
+      logins++;
+      assert.equal(req.method, "POST");
+      assert.equal(req.headers?.["Content-Type"], "application/json");
+      assert.equal(Object.keys(JSON.parse(req.body ?? "{}")).sort().join(","), "password,username");
+      if (rejectLogin) return { status: 401, body: "" };
+      return {
+        status: 200, body: '{"success":true}',
+        headers: { "Set-Cookie": `mock_session=fixture${logins}; Path=/; Max-Age=600; HttpOnly` },
+      };
+    }
+    const hasCookie = req.headers?.Cookie === `mock_session=fixture${logins}`;
+    if (path === "/api/auth/session") {
+      confirmations++;
+      assert.ok(hasCookie);
+      return { status: 200, body: '{"authenticated":true}' };
+    }
+    searches++;
+    if (!hasCookie || rejectCookie) {
+      rejectCookie = false;
+      return { status: 401, body: "" };
+    }
+    return { status: 200, body: '{"r":[]}' };
+  };
+  const lookup = (id: number) => {
+    const source = new WebDAVSource(env, new KVCache(env), settings);
+    assert.ok(source.start());
+    source.folders({ ...album, id: `al-${id}` });
+    return source.feedStatus();
+  };
+
+  assert.equal(lookup(1), undefined);
+  assert.equal(lookup(2), undefined);
+  assert.deepEqual([logins, confirmations, searches], [1, 1, 2]);
+  assert.equal([...kvMap.values()].some((value) => value.includes("mock_session")), false);
+  now += 31_000;
+  rejectCookie = true;
+  assert.equal(lookup(3), undefined);
+  assert.deepEqual([logins, confirmations, searches], [2, 2, 4]);
+  now += 31_000;
+  rejectCookie = true;
+  rejectLogin = true;
+  for (const [i, delay] of [300_000, 1_800_000, 7_200_000, 7_200_000].entries()) {
+    const health = lookup(4 + i);
+    assert.match(health?.message ?? "", /Scene-FTP sign-in failed/);
+    assert.equal(health?.retryAt, now + delay);
+    assert.equal(lookup(4 + i)?.retryAt, now + delay);
+    assert.equal(logins, 3 + i);
+    now += delay;
+  }
+  rejectLogin = false;
+  assert.equal(lookup(8), undefined);
+  assert.equal(confirmations, 3);
+});
+
+test("Scene-FTP only lists a guessed release folder after a successful exact HEAD", () => {
+  const settings = { webdavUsername: "fixture" };
+  const { env } = makeFakeHost();
+  env.secret = { get: () => String(1), set: () => {} };
+  const calls: string[] = [];
+  env.http.fetch = (req) => {
+    const path = new URL(req.url).pathname;
+    calls.push(req.method ?? "GET");
+    assert.match(path, /-2001-GRP(?:-FTP)?\/$/);
+    if (req.method === "HEAD") return { status: path.endsWith("-FTP/") ? 200 : 404, body: "" };
+    return { status: 207, body:
+      `<multistatus><response><href>${path}01.mp3</href><getcontentlength>800000</getcontentlength></response></multistatus>` };
+  };
+  const source = new WebDAVSource(env, new KVCache(env), settings);
+  assert.ok(source.start());
+  const [normal, duplicate] = source.foldersFromReleaseNames(["Artist-Album-MP3-2001-GRP"]);
+  assert.deepEqual(source.files(normal, true), []);
+  assert.deepEqual(source.files(normal, true), []);
+  assert.equal(source.files(duplicate, true).length, 1);
+  assert.deepEqual(calls, ["HEAD", "HEAD", "PROPFIND"]);
 });
 
 function trackItemFor(album: CanonicalAlbum, trackIdx: number): KindItem {

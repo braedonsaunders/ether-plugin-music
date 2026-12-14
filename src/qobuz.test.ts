@@ -65,7 +65,13 @@ function fixtureHost() {
     http: { fetch: (request) => {
       calls.push(request);
       const url = new URL(request.url);
-      if (options.sceneOutage && url.hostname === "scene-ftp.com") return { status: 503, body: "" };
+      if (options.sceneOutage && url.hostname === "scene-ftp.com") {
+        if (url.pathname === "/api/auth/login") {
+          return { status: 200, headers: { "Set-Cookie": "mock_session=fixture; Path=/" }, body: '{"success":true}' };
+        }
+        if (url.pathname === "/api/auth/session") return { status: 200, body: '{"authenticated":true}' };
+        return { status: 503, body: "" };
+      }
       if (url.hostname === "play.qobuz.com") {
         if (url.pathname === "/login") {
           return { status: 200, body: '<script defer src="/resources/1.2.3-b123/bundle.js"></script>' };

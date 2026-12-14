@@ -1698,11 +1698,11 @@ export class AlbumResolver {
     const track = album?.tracks.find((candidate) => candidate.id === item.id);
     if (!album || !track) return [];
     const pref = this.settings.qualityPreference;
-    type Folder = ReturnType<WebDAVSource["indexedFolders"]>[number];
+    type Folder = ReturnType<WebDAVSource["folders"]>[number];
     const attempted = new Set<string>();
     const sameRelease = (folder: Folder) => folder.path.replace(/-FTP\/$/i, "/");
     const isDuplicate = (folder: Folder) => /-FTP$/i.test(folder.title);
-    const matchFolders = (paths: Folder[]): PlayableSource[] => {
+    const matchFolders = (paths: Folder[], requireHead = false): PlayableSource[] => {
       const ranked = paths
         .filter((folder) => !attempted.has(folder.path) && (isDuplicate(folder) ? duplicate : normal))
         .map((folder) => ({
@@ -1717,7 +1717,7 @@ export class AlbumResolver {
       const matches: Array<{ folder: Folder; source: PlayableSource; score: number }> = [];
       for (const { folder, score } of ranked.slice(0, 3)) {
         attempted.add(folder.path);
-        const files = webdav.files(folder);
+        const files = webdav.files(folder, requireHead);
         if (!files.length) continue;
         const match = matchAlbumReleaseFiles(album, folder.title, files, pref);
         const index = match.matched ? match.tracks[item.id]?.fileIndex : undefined;
@@ -1741,11 +1741,9 @@ export class AlbumResolver {
     };
 
     const fromFeed = matchFolders(webdav.folders(album));
-    if (fromFeed.length) return fromFeed;
-    const indexed = matchFolders(webdav.indexedFolders(album));
-    if (indexed.length) return indexed;
-    const legacy = matchFolders(webdav.legacyFolders(album));
-    if (legacy.length || webdav.feedLookupBackoff) return legacy;
+    if (fromFeed.length || !webdav.feedLookupBackoff) return fromFeed;
+    const legacy = matchFolders(webdav.legacyFolders(album), true);
+    if (legacy.length) return legacy;
     const searchBudget = webdav.searchBudgetMs();
     if (searchBudget < 300) return [];
     const query = indexerQueryText(`${album.artistName} ${album.title}`);
@@ -1757,7 +1755,10 @@ export class AlbumResolver {
       searchBudget,
       true,
     );
-    return matchFolders(webdav.foldersFromReleaseNames(candidates.flatMap((candidate) => candidate.title ? [candidate.title] : [])));
+    return matchFolders(
+      webdav.foldersFromReleaseNames(candidates.flatMap((candidate) => candidate.title ? [candidate.title] : [])),
+      true,
+    );
   }
 
   /**
