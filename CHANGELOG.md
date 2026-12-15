@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.4.12
+
+Thanks to machetie for these fixes.
+
+- When another source also has the track, Music offers that copy second, so if the first copy fails Ether tries a different source next.
+- When Ether declines a search for now, Music keeps preparing the track instead of saying it was not found.
+- Cover albums by the artist you asked for, like "X Sings The Beatles", are no longer picked in place of the real album.
+- A plugin folder that holds only some of an album's tracks still plays the tracks it names.
+- A Usenet check that had to be put off now finishes in the next pass instead of being dropped.
+
 ## 0.4.11
 
 - Scene-FTP starts tracks faster. A track you have played before starts in about a second, and a new album no longer waits on slow file matching.
