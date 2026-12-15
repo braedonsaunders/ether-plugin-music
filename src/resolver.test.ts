@@ -3043,7 +3043,7 @@ test("a matched multi-volume RAR whose matching eats the slice still gets its us
                 index: 0,
                 path: "discovery.part01.rar",
                 size: 100_000_000,
-                members: album.tracks.map((t, idx) => ({ path: `${String(idx + 1).padStart(2, "0")} - ${t.title}.flac`, size: 30_000_000 })),
+                members: album.tracks.map((t, idx) => ({ index: idx, path: `${String(idx + 1).padStart(2, "0")} - ${t.title}.flac`, size: 30_000_000 })),
               },
               { index: 1, path: "discovery.part02.rar", size: 100_000_000 },
             ],
@@ -3060,7 +3060,7 @@ test("a matched multi-volume RAR whose matching eats the slice still gets its us
   // Matching a 39-track archive costs seconds in the plugin sandbox. The match is not timed by the fake host, so
   // its cost is charged where it is reported: each time the archive is logged as matched, 2.5 s of the slice are gone.
   env.log = (_level, msg) => {
-    if (msg.includes("matched=true")) clock += 2500;
+    if (String(msg).includes("matched=true")) clock += 2500;
   };
   const cache = new KVCache(env);
   cache.set("album_v2:al-302127", album, 60_000);
@@ -4242,7 +4242,7 @@ test("refused: an early-returning search with pending indexers is not treated as
     searchRefused({
       candidates: [],
       done: false,
-      pending: ["nzb1"],
+      pending: [{ indexerId: "nzb1" }],
       indexers: [{ indexerId: "tor1", status: "skipped", ms: 0 }],
     }),
     false
@@ -4253,7 +4253,7 @@ test("refused: an early-returning search with pending indexers is not treated as
       return {
         candidates: [],
         done: false,
-        pending: ["nzb1"],
+        pending: [{ indexerId: "nzb1" }],
         indexers: [{ indexerId: "tor1", status: "skipped", ms: 0 }],
       };
     }
@@ -4465,6 +4465,7 @@ test("deferred usenet_check: resumed slice runs the check even after slow KV sta
               path: "discovery.part01.rar",
               size: 100_000_000,
               members: album.tracks.map((t, idx) => ({
+                index: idx,
                 path: `${String(idx + 1).padStart(2, "0")} - ${t.title}.flac`,
                 size: 30_000_000,
               })),
@@ -4543,6 +4544,7 @@ test("deferred usenet_check: switching to lossless_only does not reuse a kept lo
               path: "discovery.part01.rar",
               size: 60_000_000,
               members: album.tracks.map((t, idx) => ({
+                index: idx,
                 path: `${String(idx + 1).padStart(2, "0")} - ${t.title}.mp3`,
                 size: 10_000_000,
               })),
