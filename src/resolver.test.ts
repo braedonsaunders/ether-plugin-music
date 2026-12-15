@@ -202,9 +202,9 @@ test("Scene-FTP skips stale search paths and plays only exact hrefs from the rel
     if (request.url.startsWith(origin + "/api/search?")) {
       const query = new URL(request.url);
       assert.equal(query.searchParams.get("q"), "daft punk discovery");
-      assert.equal(query.searchParams.get("scope"), "/media/MUSIC");
+      assert.equal(query.searchParams.get("scope"), null);
       assert.equal(query.searchParams.get("pageSize"), "10");
-      assert.equal(request.headers?.Accept, "application/json");
+      assert.equal(request.headers?.Accept, undefined);
       return { status: 200, body: JSON.stringify({ r: [
         { t: "d", n: decodeURIComponent(stale.slice("/webdav".length, -1)) },
         { t: "f", n: decodeURIComponent(file.slice("/webdav".length)) },
@@ -333,7 +333,7 @@ test("Scene-FTP reuses confirmed sessions and backs off failed sign-ins", () => 
   rejectCookie = true;
   assert.equal(lookup(3), undefined);
   assert.deepEqual([logins, confirmations, searches], [2, 2, 4]);
-  assert.equal([...kvMap.keys()].filter((key) => key.includes(":search:v4:")).length, 3);
+  assert.equal([...kvMap.keys()].filter((key) => key.includes(":search:v5:")).length, 3);
   now += 31_000;
   rejectCookie = true;
   rejectLogin = true;
@@ -392,10 +392,11 @@ test("Scene-FTP search diagnoses an empty result, expires it in two minutes, and
     assert.equal(url.pathname, "/api/search");
     const query = url.searchParams.get("q") ?? "";
     searches.push(query);
-    const results = query === "fixture words" ? Array.from({ length: 6 }, (_, i) => ({
+    const results = query === "Fixture Words" ? Array.from({ length: 6 }, (_, i) => ({
       n: `/media/MUSIC/MP3/Fixture-${i + 1}`, t: "d",
     })) : [];
-    return { status: 200, body: JSON.stringify({ r: results }) };
+    if (query === "Fixture Words") assert.equal(url.searchParams.get("scope"), "/media/MUSIC/MP3");
+    return { status: 200, body: JSON.stringify({ sessionToken: "sensitive-placeholder", r: results }) };
   };
   withFakeSceneLogin(env);
   const handle = createHandler(env);
@@ -419,13 +420,22 @@ test("Scene-FTP search diagnoses an empty result, expires it in two minutes, and
 
   const action = handle({
     method: "POST", path: "/ether/v1/setup/test-scene-ftp-search",
-    body: { fields: { sceneFtpSearchQuery: "Fixture Words" } },
-  }).body as { ok: boolean; status: number; resultCount: number; names: string[]; detail: string };
+    body: { fields: { sceneFtpSearchQuery: "Fixture Words" }, scope: "/media/MUSIC/MP3/" },
+  }).body as {
+    ok: boolean; status: number; resultCount: number; names: string[]; detail: string;
+    bodyKeys: string[]; bodyPreview: string; loginStatus: number; sessionStatus: number; cookiePresent: boolean;
+  };
   assert.equal(action.ok, true);
   assert.equal(action.status, 200);
   assert.equal(action.resultCount, 6);
   assert.deepEqual(action.names, ["Fixture-1", "Fixture-2", "Fixture-3", "Fixture-4", "Fixture-5"]);
   assert.match(action.detail, /HTTP 200, 6 results/);
+  assert.deepEqual(action.bodyKeys, ["sessionToken", "r"]);
+  assert.match(action.bodyPreview, /Fixture-1/);
+  assert.ok(new TextEncoder().encode(action.bodyPreview).length <= 300);
+  assert.ok(!action.bodyPreview.includes("sensitive-placeholder"));
+  assert.ok(logs.every((line) => !line.includes("sensitive-placeholder")));
+  assert.deepEqual([action.loginStatus, action.sessionStatus, action.cookiePresent], [200, 200, true]);
 });
 
 function trackItemFor(album: CanonicalAlbum, trackIdx: number): KindItem {

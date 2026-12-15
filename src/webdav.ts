@@ -60,6 +60,41 @@ interface SearchResult {
   resultCount?: number;
   deferred?: boolean;
   authBackoff?: FeedBackoff;
+  bodyKeys?: string[];
+  bodyPreview?: string;
+  previewNames?: string[];
+  cookiePresent?: boolean;
+}
+
+function formParameter(value: string): string {
+  return encodeURIComponent(value).replace(/[!'()~]|%20/g, (part) =>
+    part === "%20" ? "+" : "%" + part.charCodeAt(0).toString(16).toUpperCase());
+}
+
+function bodyKey(key: string): string {
+  return /^[a-zA-Z0-9_.-]{1,64}$/.test(key) ? key : "[redacted-key]";
+}
+
+function displaySearchName(value: string): string {
+  return value.replace(/^[a-z][a-z0-9+.-]*:\/\/[^/]*@/i, "https://")
+    .split(/[?#]/, 1)[0].replace(/[\s\p{Cc}]+/gu, " ").slice(0, 200);
+}
+
+function responsePreview(body: unknown, redact: (value: string) => string): string {
+  const clean = (value: unknown, key = "", depth = 0): unknown => {
+    if (/cookie|token|secret|password|passphrase|authorization|credential|api.?key|csrf|session.?id/i.test(key))
+      return "[redacted]";
+    if (typeof value === "string") {
+      return /^(?:n|name|title|path)$/i.test(key) ? displaySearchName(redact(value)) : "[redacted]";
+    }
+    if (value === null || typeof value !== "object") return value;
+    if (depth >= 6) return "[truncated]";
+    if (Array.isArray(value)) return value.slice(0, 12).map((item) => clean(item, key, depth + 1));
+    return Object.fromEntries(Object.entries(value).slice(0, 24).map(([name, item]) =>
+      [bodyKey(redact(name)), clean(item, name, depth + 1)]));
+  };
+  const bytes = new TextEncoder().encode(JSON.stringify(clean(body)));
+  return new TextDecoder().decode(bytes.slice(0, 300)).replace(/\ufffd$/, "");
 }
 
 function httpStatus(status?: number): string {
@@ -405,33 +440,53 @@ export class WebDAVSource {
     return { authBackoff: state };
   }
 
-  private searchWithSession(terms: string): SearchResult {
+  private searchWithSession(terms: string, scope = ""): SearchResult {
     const secrets = this.env.secret;
     if (!secrets || !this.search) return { deferred: true };
     const search = this.search;
-    const query = encodeURIComponent(terms).replace(/%20/g, "+");
+    const query = formParameter(terms);
+    // The UI leaves scope out unless the user selects a folder.
     const url = search.origin + search.path + `?q=${query}&page=1&pageSize=${SEARCH_LIMIT}` +
-      `&sortorder=modified&sorttype=desc&scope=${encodeURIComponent(SEARCH_SCOPE)}`;
-
-    const fetch = (cookie: string): SearchResult => {
-      if (this.deadline - this.env.now() < 100) return { deferred: true };
-      const response = this.request({ url, headers: { Accept: "application/json", Cookie: cookie } }, false);
-      let rows: SearchRow[] | undefined;
-      let resultCount: number | undefined;
-      if (response?.status === 200) {
-        try {
-          const parsed = JSON.parse(response.body)?.r;
-          if (Array.isArray(parsed)) {
-            resultCount = parsed.length;
-            rows = parsed.filter((row): row is SearchRow => row && typeof row.n === "string");
-          }
-        } catch { /* An invalid response is a search failure. */ }
-      }
-      this.env.log("info", `Scene-FTP search "${terms}": ${httpStatus(response?.status)}, results ${resultCount ?? "unavailable"}. ${url.slice(url.indexOf("?"))}`);
-      return { response, rows, resultCount };
-    };
+      "&sortorder=modified&sorttype=desc" + (scope ? `&scope=${formParameter(scope)}` : "");
 
     let attempt: SignInStatus | undefined;
+    const fetch = (cookie: string): SearchResult => {
+      if (this.deadline - this.env.now() < 100) return { deferred: true };
+      const response = this.request({ url, headers: { Cookie: cookie } }, false);
+      let rows: SearchRow[] | undefined;
+      let resultCount: number | undefined;
+      let bodyKeys: string[] | undefined;
+      let bodyPreview: string | undefined;
+      let previewNames: string[] | undefined;
+      const cookieValues = cookie.split(/;\s*/).map((pair) => pair.slice(pair.indexOf("=") + 1)).filter(Boolean);
+      const redact = (value: string) => cookieValues.reduce(
+        (safe, secret) => safe.replaceAll(secret, "[redacted]"), value);
+      if (response) {
+        try {
+          const data = JSON.parse(response.body);
+          bodyKeys = data && typeof data === "object" ? Object.keys(data).slice(0, 30).map((key) => bodyKey(redact(key))) : [];
+          bodyPreview = responsePreview(data, redact);
+          if (response.status === 200 && Array.isArray(data?.r)) {
+            resultCount = data.r.length;
+            const parsedRows: SearchRow[] = data.r.filter((row: unknown): row is SearchRow =>
+              Boolean(row && typeof row === "object" && "n" in row && typeof row.n === "string"));
+            rows = parsedRows;
+            previewNames = parsedRows.slice(0, 5).map((row) =>
+              displaySearchName(redact(row.n)).split("/").filter(Boolean).pop()?.slice(0, 65) ?? "");
+          }
+        } catch {
+          const contentType = Object.entries(response.headers ?? {}).find(([key]) =>
+            key.toLowerCase() === "content-type")?.[1].split(";")[0].trim();
+          bodyPreview = contentType && /^[\w.+-]+\/[\w.+-]+$/.test(contentType)
+            ? `Response was not valid JSON (${contentType}).` : "Response was not valid JSON.";
+        }
+      }
+      this.env.log("info", `Scene-FTP search ${JSON.stringify(terms)}: ${httpStatus(response?.status)}, results ${resultCount ?? "unavailable"}. ${url.slice(url.indexOf("?"))}`);
+      const signIn = attempt ?? this.lastSignIn();
+      this.env.log("debug", `Scene-FTP search diagnostics: login ${httpStatus(signIn?.loginStatus)}, session ${httpStatus(signIn?.sessionStatus)}, cookie present; JSON keys ${bodyKeys?.join(", ") || "none"}; body ${bodyPreview ?? "unavailable"}`);
+      return { response, rows, resultCount, bodyKeys, bodyPreview, previewNames, cookiePresent: true };
+    };
+
     try {
       const cached = this.readSession();
       if (cached) {
@@ -491,28 +546,41 @@ export class WebDAVSource {
     }
   }
 
-  testSearch(input: string, budgetMs?: number) {
-    const terms = indexerQueryText(input.slice(0, 160)).toLowerCase();
+  testSearch(input: string, budgetMs?: number, selectedScope = "") {
+    const terms = input.trim().slice(0, 160);
+    const scope = selectedScope.trim().replace(/\/+$/, "");
+    if (scope && !/^\/media\/MUSIC(?:\/(?:MP3|LOSSLESS|FLAC))?$/.test(scope)) {
+      const detail = "Choose a Scene-FTP music folder for the search scope.";
+      return { ok: false, detail, message: detail };
+    }
     if (!terms || !this.start(budgetMs, true)) {
       const detail = terms ? "Check that Scene-FTP is enabled and its sign-in is saved."
         : "Enter an artist and album to test Scene-FTP search.";
       return { ok: false, detail, message: detail };
     }
-    // The owner action runs a single uncached search using the same session policy.
-    const result = this.searchWithSession(terms);
-    const names = (result.rows ?? []).slice(0, 5).map((row) => row.n.split("/").filter(Boolean).pop()?.slice(0, 75) ?? "");
+    const result = this.searchWithSession(terms, scope);
+    const names = result.previewNames ?? [];
     const status = result.response?.status ?? result.authBackoff?.status;
+    const signIn = this.lastSignIn();
+    const cookiePresent = result.cookiePresent ?? signIn?.cookiePresent ?? false;
     const detail = result.authBackoff ? signInReason(status)
       : result.deferred ? "Scene-FTP search could not start. Try again shortly."
         : `Scene-FTP search: ${httpStatus(status)}, ${result.resultCount ?? "unknown"} results.`;
+    const auth = `Login ${httpStatus(signIn?.loginStatus)}, session ${httpStatus(signIn?.sessionStatus)}, cookie ${cookiePresent ? "present" : "absent"}.`;
+    const keys = `JSON keys: ${result.bodyKeys?.join(", ") || "none"}.`;
     return {
       ok: result.rows !== undefined,
-      detail: [detail, ...names].join("\n"),
-      message: detail,
+      detail: [detail, auth, keys, result.bodyPreview, ...names].filter(Boolean).join("\n"),
+      message: detail + " " + auth,
       status,
+      loginStatus: signIn?.loginStatus ?? null,
+      sessionStatus: signIn?.sessionStatus ?? null,
+      cookiePresent,
+      scope,
       resultCount: result.resultCount,
       names,
-      signIn: this.lastSignIn(),
+      bodyKeys: result.bodyKeys ?? [],
+      bodyPreview: result.bodyPreview ?? null,
     };
   }
 
@@ -520,7 +588,7 @@ export class WebDAVSource {
     if (!this.search || !this.share) return [];
     const terms = albumSearchTerms(album);
     if (!terms) return [];
-    const key = this.scope + ":search:v4:" + md5(terms);
+    const key = this.scope + ":search:v5:" + md5(terms);
     const noMatch = () => {
       this.searchSkipReason = `Scene-FTP search found no match for ${terms}`;
       this.searchRetryAt = this.env.now() + EMPTY_SEARCH_TTL_MS;
