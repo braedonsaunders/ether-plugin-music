@@ -4438,3 +4438,145 @@ test("cover albums: diacritics are folded and Various Artists is never treated a
     false
   );
 });
+
+test("deferred usenet_check: resumed slice runs the check even after slow KV startup past 900ms", () => {
+  const album = sampleDiscoveryAlbum();
+  const rar: SourceCandidate = {
+    title: "Daft Punk - Discovery (2001) [FLAC]",
+    indexer: "Example Indexer",
+    nzbUrl: "https://indexer.example/api?t=get&id=slow-resume-rar",
+    size: 430_000_000,
+  };
+  let clock = 1_760_000_000_000;
+  let slowKvStageRead = false;
+  const host = makeFakeHost({
+    onResolve: (q) => {
+      if (q.kind === "indexer_search") {
+        clock += 200;
+        return { candidates: [rar] };
+      }
+      if (q.kind === "release_files") {
+        clock += 1800; // past USENET_CHECK_START_CUTOFF_MS so usenet_check defers
+        return {
+          candidates: [{
+            ...q.candidate!,
+            files: [{
+              index: 0,
+              path: "discovery.part01.rar",
+              size: 100_000_000,
+              members: album.tracks.map((t, idx) => ({
+                path: `${String(idx + 1).padStart(2, "0")} - ${t.title}.flac`,
+                size: 30_000_000,
+              })),
+            }],
+          }],
+        };
+      }
+      if (q.kind === "usenet_check") {
+        clock += 500;
+        return { candidates: [{ ...rar, usenetCheck: { available: true, checked: 16, missing: 0, cached: false } }] };
+      }
+      return { candidates: [] };
+    },
+  });
+  host.env.now = () => clock;
+  const origGet = host.env.kv.get;
+  host.env.kv.get = (k: string) => {
+    const val = origGet(k);
+    if (slowKvStageRead && k.startsWith("alb_stage_")) {
+      // Simulate slow KV read / startup taking 1000ms (> 900ms Usenet pre-guard) on the resumed slice.
+      clock += 1000;
+    }
+    return val;
+  };
+  const settings = {
+    qualityPreference: "flac_preferred" as const,
+    newznabCategories: "3000,3010,3040",
+    videoQualityPreference: "uhd_preferred" as const,
+    concertNewznabCategories: "2000,2040,2045,3020,5000",
+    curatedSize: "standard" as const,
+    enrichMusicBrainz: false,
+  };
+  const makeResolver = () => {
+    const cache = new KVCache(host.env);
+    cache.set(`album_v2:${album.id}`, album, 60_000);
+    const catalog = new MusicCatalog(host.env, cache, new DeezerClient(host.env, cache), new MusicBrainzClient(host.env, cache), settings);
+    return new AlbumResolver(host.env, cache, catalog, settings);
+  };
+
+  // Slice 1: lists & matches, then defers usenet_check into KV stage.
+  const s1 = makeResolver().resolve({ item: trackItemFor(album, 0) });
+  assert.equal(s1.pending, true);
+  assert.equal(host.calls.filter((q) => q.kind === "usenet_check").length, 0);
+
+  // Slice 2 (fresh worker/restart with slow KV stage read >900ms): must still execute the resumed usenet_check.
+  slowKvStageRead = true;
+  const s2 = makeResolver().resolve({ item: trackItemFor(album, 0) });
+  assert.equal(s2.pending, undefined);
+  assert.equal(s2.sources[0]?.release?.candidate?.nzbUrl, rar.nzbUrl);
+  assert.equal(host.calls.filter((q) => q.kind === "usenet_check").length, 1);
+  assert.equal(host.calls.filter((q) => q.kind === "release_files").length, 1);
+});
+
+test("deferred usenet_check: switching to lossless_only does not reuse a kept lossy match on resume", () => {
+  const album = sampleDiscoveryAlbum();
+  const mp3Rar: SourceCandidate = {
+    title: "Daft Punk - Discovery (2001) [MP3 320]",
+    indexer: "Example Indexer",
+    nzbUrl: "https://indexer.example/api?t=get&id=mp3-rar",
+    size: 120_000_000,
+  };
+  let clock = 1_760_000_000_000;
+  const host = makeFakeHost({
+    onResolve: (q) => {
+      if (q.kind === "indexer_search") {
+        clock += 200;
+        return { candidates: [mp3Rar] };
+      }
+      if (q.kind === "release_files") {
+        clock += 1800;
+        return {
+          candidates: [{
+            ...q.candidate!,
+            files: [{
+              index: 0,
+              path: "discovery.part01.rar",
+              size: 60_000_000,
+              members: album.tracks.map((t, idx) => ({
+                path: `${String(idx + 1).padStart(2, "0")} - ${t.title}.mp3`,
+                size: 10_000_000,
+              })),
+            }],
+          }],
+        };
+      }
+      if (q.kind === "usenet_check") {
+        return { candidates: [{ ...mp3Rar, usenetCheck: { available: true, checked: 8, missing: 0, cached: false } }] };
+      }
+      return { candidates: [] };
+    },
+  });
+  host.env.now = () => clock;
+  const baseSettings = {
+    newznabCategories: "3000,3010,3040",
+    videoQualityPreference: "uhd_preferred" as const,
+    concertNewznabCategories: "2000,2040,2045,3020,5000",
+    curatedSize: "standard" as const,
+    enrichMusicBrainz: false,
+  };
+  const runWithPref = (qualityPreference: "flac_preferred" | "lossless_only") => {
+    const settings = { ...baseSettings, qualityPreference };
+    const cache = new KVCache(host.env);
+    cache.set(`album_v2:${album.id}`, album, 60_000);
+    const catalog = new MusicCatalog(host.env, cache, new DeezerClient(host.env, cache), new MusicBrainzClient(host.env, cache), settings);
+    return new AlbumResolver(host.env, cache, catalog, settings).resolve({ item: trackItemFor(album, 0) });
+  };
+
+  // Slice 1 under flac_preferred defers the MP3 RAR with its kept match.
+  const s1 = runWithPref("flac_preferred");
+  assert.equal(s1.pending, true);
+  // Slice 2 after switching to lossless_only must reject the lossy archive rather than reusing the kept match.
+  const s2 = runWithPref("lossless_only");
+  assert.equal(s2.pending, undefined);
+  assert.deepEqual(s2.sources, []);
+});

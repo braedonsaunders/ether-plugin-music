@@ -2395,6 +2395,7 @@ export class AlbumResolver {
     while (stage.nextIdx < stage.preRanked.length) {
       const { cand, score: preScore } = stage.preRanked[stage.nextIdx];
       const isPlugin = isPluginCandidate(cand);
+      const isResumed = stage.listed?.ref === candidateRefOf(cand);
       const fullVerified = stage.verified.filter(
         (v) =>
           !v.partial &&
@@ -2408,7 +2409,7 @@ export class AlbumResolver {
         break;
       }
       // Always allow at least 1 probe on a fresh continuation call; stop before blowing budget.
-      if (stage.nextIdx > 0 && this.env.now() - startMs >= budgetMs) {
+      if (!isResumed && stage.nextIdx > 0 && this.env.now() - startMs >= budgetMs) {
         if (this.hasFullVerifiedRelease(stage)) {
           // We already have a full verified match — return it immediately rather than waiting!
           break;
@@ -2422,7 +2423,7 @@ export class AlbumResolver {
       // Usenet release_files fetches an NZB over HTTP (1-3s), and unconfirmed Debrid probes
       // (Real-Debrid / AllDebrid / Debrid-Link) may invoke acquireOn (~0.5-1.5s); yield
       // cleanly if we already consumed part of the 5s route budget.
-      if (isUsenetCandidate(cand) && this.env.now() - startMs >= 900) {
+      if (!isResumed && isUsenetCandidate(cand) && this.env.now() - startMs >= 900) {
         if (this.hasFullVerifiedRelease(stage)) break;
         this.cache.set(this.releaseKey(albumStageKey(albumId)), stage, STAGE_CACHE_TTL_MS);
         return { done: false, verifiedCount: 0 };
@@ -3015,7 +3016,12 @@ export class AlbumResolver {
       return false;
     }
 
-    const match = listed.match ?? matchAlbumReleaseFiles(album, cand.title || "", files, this.settings.qualityPreference, {
+    const reusableMatch =
+      listed.match &&
+      !(this.settings.qualityPreference === "lossless_only" && !listed.match.quality?.lossless)
+        ? listed.match
+        : undefined;
+    const match = reusableMatch ?? matchAlbumReleaseFiles(album, cand.title || "", files, this.settings.qualityPreference, {
       allowPartial: isPluginCandidate(cand),
     });
     const archiveFiles = files.filter((f) => isArchivePath(f.path));
@@ -3551,18 +3557,19 @@ export class AlbumResolver {
     }
 
     while (stage.nextIdx < stage.preRanked.length) {
+      const { cand, score: preScore } = stage.preRanked[stage.nextIdx];
+      const isResumed = stage.listed?.ref === candidateRefOf(cand);
       const hasHd = stage.verified.some((v) => v.qualityTier === "uhd" || v.qualityTier === "1080p");
       if (stage.verified.length >= MAX_CACHED_RELEASES && hasHd) {
         break;
       }
-      if (stage.nextIdx > 0 && this.env.now() - startMs >= budgetMs) {
+      if (!isResumed && stage.nextIdx > 0 && this.env.now() - startMs >= budgetMs) {
         if (stage.verified.length > 0) break;
         this.cache.set(this.releaseKey(concertStageKey(concertId)), stage, STAGE_CACHE_TTL_MS);
         return { done: false, verifiedCount: 0 };
       }
 
-      const { cand, score: preScore } = stage.preRanked[stage.nextIdx];
-      if (isUsenetCandidate(cand) && this.env.now() - startMs >= 900) {
+      if (!isResumed && isUsenetCandidate(cand) && this.env.now() - startMs >= 900) {
         if (stage.verified.length > 0) break;
         this.cache.set(this.releaseKey(concertStageKey(concertId)), stage, STAGE_CACHE_TTL_MS);
         return { done: false, verifiedCount: 0 };
