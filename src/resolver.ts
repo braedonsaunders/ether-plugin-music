@@ -2069,9 +2069,21 @@ export class AlbumResolver {
     const first = relOf(sources[0]);
     if (!first) return sources;
     const firstKey = this.sourceKeyOf(first);
+    const isFullVerified = (r: VerifiedAlbumRelease) =>
+      !r.partial && !r.isArchiveFallback && !r.isUnconfirmedDebridFallback;
     const idx = sources.findIndex((s, i) => {
       const r = i > 0 ? relOf(s) : undefined;
-      return !!r && !r.isArchiveFallback && !r.isUnconfirmedDebridFallback && this.sourceKeyOf(r) !== firstKey;
+      if (!r || r.isArchiveFallback || r.isUnconfirmedDebridFallback || this.sourceKeyOf(r) === firstKey) {
+        return false;
+      }
+      // Never promote a partial copy ahead of a full verified release.
+      if (r.partial && sources.slice(1, i).some((prev) => {
+        const pr = relOf(prev);
+        return !!pr && isFullVerified(pr);
+      })) {
+        return false;
+      }
+      return true;
     });
     if (idx < 0) return sources;
     this.env.log("debug", `resolve: second copy from another source: ${sources[0].id} then ${sources[idx].id}`);
@@ -2295,7 +2307,7 @@ export class AlbumResolver {
   }
 
   private isSatisfiedAlbumRelease(v: VerifiedAlbumRelease, trackCount: number): boolean {
-    if (v.isArchiveFallback || v.isUnconfirmedDebridFallback) return false;
+    if (v.partial || v.isArchiveFallback || v.isUnconfirmedDebridFallback) return false;
     if (Object.keys(v.tracks).length < trackCount) return false;
     if (this.settings.qualityPreference === "high_bitrate") {
       return (
@@ -2375,15 +2387,22 @@ export class AlbumResolver {
     while (stage.nextIdx < stage.preRanked.length) {
       const { cand, score: preScore } = stage.preRanked[stage.nextIdx];
       const isPlugin = isPluginCandidate(cand);
-      const hasLossless = stage.verified.some((v) => v.qualityTier === "flac" || v.qualityTier === "flac24");
-      if (!isPlugin && stage.verified.length >= MAX_CACHED_RELEASES && hasLossless) {
+      const fullVerified = stage.verified.filter(
+        (v) =>
+          !v.partial &&
+          !v.isArchiveFallback &&
+          !v.isUnconfirmedDebridFallback &&
+          Object.keys(v.tracks).length >= stage.album.tracks.length
+      );
+      const hasLossless = fullVerified.some((v) => v.qualityTier === "flac" || v.qualityTier === "flac24");
+      if (!isPlugin && fullVerified.length >= MAX_CACHED_RELEASES && hasLossless) {
         if (this.jumpToPluginCopy(stage)) continue;
         break;
       }
       // Always allow at least 1 probe on a fresh continuation call; stop before blowing budget.
       if (stage.nextIdx > 0 && this.env.now() - startMs >= budgetMs) {
-        if (stage.verified.length > 0) {
-          // We already have a verified match — return it immediately rather than waiting!
+        if (this.hasFullVerifiedRelease(stage)) {
+          // We already have a full verified match — return it immediately rather than waiting!
           break;
         }
         this.cache.set(this.releaseKey(albumStageKey(albumId)), stage, STAGE_CACHE_TTL_MS);
@@ -2396,12 +2415,12 @@ export class AlbumResolver {
       // (Real-Debrid / AllDebrid / Debrid-Link) may invoke acquireOn (~0.5-1.5s); yield
       // cleanly if we already consumed part of the 5s route budget.
       if (isUsenetCandidate(cand) && this.env.now() - startMs >= 900) {
-        if (stage.verified.length > 0) break;
+        if (this.hasFullVerifiedRelease(stage)) break;
         this.cache.set(this.releaseKey(albumStageKey(albumId)), stage, STAGE_CACHE_TTL_MS);
         return { done: false, verifiedCount: 0 };
       }
       if (!isPlugin && !isUsenetCandidate(cand) && !cand.cached && this.env.now() - startMs >= 1500) {
-        if (stage.verified.length > 0) break;
+        if (this.hasFullVerifiedRelease(stage)) break;
         this.cache.set(this.releaseKey(albumStageKey(albumId)), stage, STAGE_CACHE_TTL_MS);
         return { done: false, verifiedCount: 0 };
       }
@@ -2418,7 +2437,7 @@ export class AlbumResolver {
       stage.nextIdx++;
       if (this.probeSingleCandidate(stage, cand, preScore, allowUsenetCheck, startMs)) {
         // Its usenet_check did not fit this slice: it runs first in the next one.
-        if (stage.verified.length > 0) break;
+        if (this.hasFullVerifiedRelease(stage)) break;
         this.cache.set(this.releaseKey(albumStageKey(albumId)), stage, STAGE_CACHE_TTL_MS);
         return { done: false, verifiedCount: 0 };
       }
@@ -2426,12 +2445,7 @@ export class AlbumResolver {
       // Fast-finish as soon as we have a FULL-coverage verified release matching quality preference
       // (or any full-coverage verified release when no lossless candidates remain to probe).
       // Once a full match is verified, avoid redundant provider probes.
-      const hasFullVerified = stage.verified.some(
-        (v) =>
-          !v.isArchiveFallback &&
-          !v.isUnconfirmedDebridFallback &&
-          Object.keys(v.tracks).length >= stage.album.tracks.length
-      );
+      const hasFullVerified = this.hasFullVerifiedRelease(stage);
       const hasRemainingLossless =
         hasFullVerified &&
         stage.preRanked
@@ -2452,9 +2466,22 @@ export class AlbumResolver {
     return this.finalizeAlbumResolution(albumId, stage);
   }
 
+  private hasFullVerifiedRelease(stage: ResolveStage): boolean {
+    return stage.verified.some(
+      (v) =>
+        !v.partial &&
+        !v.isArchiveFallback &&
+        !v.isUnconfirmedDebridFallback &&
+        Object.keys(v.tracks).length >= stage.album.tracks.length
+    );
+  }
+
   private hasFullOrdinaryRelease(stage: ResolveStage): boolean {
-    return stage.verified.some((release) =>
-      release.sourceKind !== "plugin" && Object.keys(release.tracks).length >= stage.album.tracks.length
+    return stage.verified.some(
+      (release) =>
+        release.sourceKind !== "plugin" &&
+        !release.partial &&
+        Object.keys(release.tracks).length >= stage.album.tracks.length
     );
   }
 
@@ -2490,7 +2517,9 @@ export class AlbumResolver {
 
   private finalizeAlbumResolution(albumId: string, stage: ResolveStage): { done: boolean; verifiedCount: number; retryInMs?: number; inconclusive?: boolean } {
     stage.verified.sort((a, b) =>
-      this.releasePriority(a.sourceKind) - this.releasePriority(b.sourceKind) || b.score - a.score
+      Number(Boolean(a.partial)) - Number(Boolean(b.partial)) ||
+      this.releasePriority(a.sourceKind) - this.releasePriority(b.sourceKind) ||
+      b.score - a.score
     );
     let finalReleases: VerifiedAlbumRelease[];
     if (stage.verified.length > 0) {
@@ -3022,6 +3051,7 @@ export class AlbumResolver {
         label: `${match.quality.label} · ${srcTag}`,
         score: Math.round((preScore + coverageBonus + healthBonus + archivePenalty + match.averageConfidence * 40 + match.quality.points * 0.5) * 10) / 10,
         candidate: isUsenet || isPlugin ? cand : { ...cand, cached: true },
+        ...(match.partial ? { partial: true } : {}),
         tracks: match.tracks,
       });
       return false;
@@ -3105,8 +3135,13 @@ export class AlbumResolver {
     // A record saved before the cover check may hold "X Sings <this artist>": never served.
     const coverOf = String(hints.artistName || item.fields?.artistName || "").trim();
 
+    const isFallback = (r: VerifiedAlbumRelease) => Number(Boolean(r.isArchiveFallback || r.isUnconfirmedDebridFallback));
+    const isPartial = (r: VerifiedAlbumRelease) => Number(Boolean(r.partial));
     const indexes = [...releases.keys()].sort(
-      (a, b) => this.releasePriority(releases[a].sourceKind) - this.releasePriority(releases[b].sourceKind),
+      (a, b) =>
+        isFallback(releases[a]) - isFallback(releases[b]) ||
+        isPartial(releases[a]) - isPartial(releases[b]) ||
+        this.releasePriority(releases[a].sourceKind) - this.releasePriority(releases[b].sourceKind),
     );
     for (const i of indexes) {
       const rel = releases[i];

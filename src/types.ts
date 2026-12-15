@@ -381,6 +381,8 @@ export interface VerifiedAlbumRelease {
    * and relies on Ether's acquire-time cache check + release.track selection.
    */
   isUnconfirmedDebridFallback?: boolean;
+  /** True when the release only matched a subset of canonical album tracks (e.g. partial folder or shorter edition). */
+  partial?: boolean;
   /** Map from canonical track ID (e.g. "tr-3135553") -> matched file in release. */
   tracks: Record<string, TrackFileMapping>;
 }

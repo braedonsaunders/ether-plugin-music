@@ -4134,3 +4134,104 @@ test("cover albums: a requested album whose own title names its artist that way 
   });
   assert.equal(r.rejected, false);
 });
+
+test("second copy: a partial plugin folder does not jump ahead of a second full verified release", () => {
+  const { item, resolver, ids } = secondCopyRig([
+    ["usenet", "nzb:two"],
+    ["plugin", "plg:community.slsksource:partial", { partial: true }],
+  ]);
+  assert.deepEqual(
+    resolver.resolve({ item }).sources.map((s) => s.id),
+    [ids[0], "nzb:two", "plg:community.slsksource:partial"]
+  );
+});
+
+test("second copy: a full plugin copy still takes second place when a partial plugin copy appears before it", () => {
+  const { item, resolver, ids } = secondCopyRig([
+    ["usenet", "nzb:two"],
+    ["plugin", "plg:community.slsksource:partial", { partial: true }],
+    ["plugin", "plg:community.slsksource:full"],
+  ]);
+  assert.deepEqual(
+    resolver.resolve({ item }).sources.map((s) => s.id),
+    [ids[0], "plg:community.slsksource:full", "nzb:two", "plg:community.slsksource:partial"]
+  );
+});
+
+test("partial folder: verifying a partial plugin folder does not short-circuit probing a full verified release", () => {
+  const album = sampleDiscoveryAlbum();
+  const partialPlugin: SourceCandidate = {
+    title: "Daft Punk - Discovery (2001) [FLAC]",
+    indexer: "SlskSource",
+    size: 120_000_000,
+    pluginRelease: { plugin: "community.slsksource", id: "peer-partial" },
+  };
+  const fullUsenet: SourceCandidate = {
+    title: "Daft Punk - Discovery (2001) [FLAC]",
+    indexer: "Example Indexer",
+    nzbUrl: "https://indexer.example/api?t=get&id=full-album",
+    size: 300_000_000,
+  };
+  let clock = 1_760_000_000_000;
+  const onResolve = (q: SourceQuery) => {
+    if (q.kind === "indexer_search") {
+      clock += 200;
+      return { candidates: [partialPlugin, fullUsenet] };
+    }
+    if (q.kind === "release_files") {
+      if (q.candidate?.pluginRelease) {
+        // Consumes >900ms so the Usenet guard would have fired if partial counted as verified.
+        clock += 1000;
+        return {
+          candidates: [{
+            ...q.candidate,
+            files: [
+              { index: 0, path: "01 - One More Time.flac", size: 30_000_000 },
+              { index: 1, path: "02 - Aerodynamique.flac", size: 30_000_000 },
+              { index: 2, path: "03 - Digital Love.flac", size: 30_000_000 },
+              { index: 3, path: "04 - Harder Better Faster Stronger (Remix).flac", size: 30_000_000 },
+            ],
+          }],
+        };
+      }
+      clock += 200;
+      return {
+        candidates: [{
+          ...q.candidate!,
+          files: album.tracks.map((t, idx) => ({
+            index: idx,
+            path: `0${idx + 1} - ${t.title}.flac`,
+            size: 30_000_000,
+          })),
+        }],
+      };
+    }
+    if (q.kind === "usenet_check") {
+      return { candidates: [{ ...q.candidate!, usenetCheck: { available: true, checked: 8, missing: 0, cached: false } }] };
+    }
+    return { candidates: [] };
+  };
+  const host = makeFakeHost({ onResolve });
+  host.env.now = () => clock;
+  const cache = new KVCache(host.env);
+  cache.set(`album_v2:${album.id}`, album, 60_000);
+  const settings = {
+    qualityPreference: "flac_preferred" as const,
+    newznabCategories: "3000,3010,3040",
+    videoQualityPreference: "uhd_preferred" as const,
+    concertNewznabCategories: "2000,2040,2045,3020,5000",
+    curatedSize: "standard" as const,
+    enrichMusicBrainz: false,
+    releaseSources: ["plugin", "usenet", "debrid"] as const,
+  };
+  const catalog = new MusicCatalog(host.env, cache, new DeezerClient(host.env, cache), new MusicBrainzClient(host.env, cache), settings);
+  const resolver = new AlbumResolver(host.env, cache, catalog, settings);
+
+  // Track 1 (present in both): full Usenet release must be probed and ranked ahead of partial plugin folder.
+  const t1 = resolveUntilAnswered(resolver, trackItemFor(album, 0));
+  assert.equal(t1.sources[0]?.release?.candidate?.nzbUrl, fullUsenet.nzbUrl);
+  assert.equal(t1.sources[1]?.release?.candidate?.pluginRelease?.id, "peer-partial");
+  // Track 2 (absent from partial folder): served cleanly from the full Usenet release without missing-track fallback.
+  const t2 = resolver.resolve({ item: trackItemFor(album, 1) });
+  assert.equal(t2.sources[0]?.release?.candidate?.nzbUrl, fullUsenet.nzbUrl);
+});
