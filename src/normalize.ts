@@ -372,13 +372,26 @@ export function isVariousArtists(artistName: string): boolean {
  * "Sings Queen of Soul", "Sings Yes Please" continue the title instead, so the artist is not the one covered.
  */
 const COVER_TAIL_WORD_RE = /^(?:song\s*book|songs\s+of|vol(?:ume)?\b|(?:greatest\s+)?hits|classics|collection|tribute|flac|mp3|wav|lossless|cd|web|\d{3}\s*kbps|\d{2}\s*bit|remaster)/;
-export function coversRequestedArtist(rel: string, artistName: string): boolean {
+function foldCoverText(text: string): string {
+  return String(text || "").normalize("NFD").replace(/[\u0300-\u036f]/g, "").toLowerCase();
+}
+function artistCoverPhraseRegex(artistName: string): RegExp | null {
+  if (isVariousArtists(artistName)) return null;
   const words = normalizeText(artistName).replace(/^the\s+/, "").split(/\s+/).filter(Boolean);
-  if (!words.length || words.join("").length < 2) return false;
+  if (!words.length || words.join("").length < 2) return null;
   const sep = "[^a-z0-9]+";
   const art = words.map((w) => w.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")).join(sep);
-  const re = new RegExp(`(?<![a-z0-9])(?:sings|plays|performs|songs?${sep}of|music${sep}of)${sep}(?:the${sep})?${art}(?![a-z0-9])`, "g");
-  const low = String(rel).toLowerCase();
+  return new RegExp(`(?<![a-z0-9])(?:sings|plays|performs|songs?${sep}of|music${sep}of)${sep}(?:the${sep})?${art}(?![a-z0-9])`, "g");
+}
+/** True when a title itself contains "<cover phrase> <artist>" (used to exempt an artist's own album title). */
+export function hasArtistCoverPhrase(text: string, artistName: string): boolean {
+  const re = artistCoverPhraseRegex(artistName);
+  return re ? re.test(foldCoverText(text)) : false;
+}
+export function coversRequestedArtist(rel: string, artistName: string): boolean {
+  const re = artistCoverPhraseRegex(artistName);
+  if (!re) return false;
+  const low = foldCoverText(rel);
   for (let m = re.exec(low); m; m = re.exec(low)) {
     const rest = low.slice(m.index + m[0].length);
     if (/^\s*[-\u2013\u2014()\[\],:;]/.test(rest)) return true;
@@ -429,7 +442,7 @@ export function isRejectedReleaseForRequest(
       // "Roberta Flack Sings The Beatles": the artist is named, but only as the one being covered.
       (!!opts?.artistName &&
         coversRequestedArtist(rel, opts.artistName) &&
-        !coversRequestedArtist(requestedAlbumTitle, opts.artistName))
+        !hasArtistCoverPhrase(requestedAlbumTitle, opts.artistName))
     ) {
       return { rejected: true, reason: "tribute or cover release" };
     }

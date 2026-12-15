@@ -40,6 +40,7 @@ import {
   isRejectedConcertVideoRelease,
   isRejectedReleaseForRequest,
   coversRequestedArtist,
+  hasArtistCoverPhrase,
   isVariousArtists,
   joinedArtistSpelling,
   normalizeText,
@@ -3139,8 +3140,14 @@ export class AlbumResolver {
     const hints = (item.hints || {}) as Record<string, unknown>;
     const durationSec = Number(hints.durationSec || item.fields?.duration || 0) || undefined;
     const sources: PlayableSource[] = [];
-    // A record saved before the cover check may hold "X Sings <this artist>": never served.
+    // A record saved before the cover check may hold "X Sings <this artist>": never served,
+    // unless the requested album's own title names its artist that way ("Songs of Leonard Cohen").
     const coverOf = String(hints.artistName || item.fields?.artistName || "").trim();
+    const albumId = String(item.parentId || hints.albumId || "");
+    const requestedAlbumTitle =
+      String(hints.albumTitle || item.fields?.albumTitle || "").trim() ||
+      (albumId ? this.cache.get<CanonicalAlbum>(`album_v2:${albumId}`)?.title || "" : "");
+    const checkCover = Boolean(coverOf) && !hasArtistCoverPhrase(requestedAlbumTitle, coverOf);
 
     const isFallback = (r: VerifiedAlbumRelease) => Number(Boolean(r.isArchiveFallback || r.isUnconfirmedDebridFallback));
     const isPartial = (r: VerifiedAlbumRelease) => Number(Boolean(r.partial));
@@ -3154,7 +3161,7 @@ export class AlbumResolver {
       const rel = releases[i];
       if (this.releasePriority(rel.sourceKind) < 0) continue;
       if (excluded.has(rel.releaseId) || excluded.has(`src-${i}-${rel.releaseId}`)) continue;
-      if (coverOf && coversRequestedArtist(String(rel.candidate?.title || ""), coverOf)) continue;
+      if (checkCover && coversRequestedArtist(String(rel.candidate?.title || ""), coverOf)) continue;
       const trackMap = rel.tracks[item.id];
       if (!trackMap) continue;
 

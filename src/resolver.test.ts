@@ -4347,3 +4347,94 @@ test("refused: a refused Scene-FTP backoff helper search does not turn a cached 
   assert.notEqual(res.body.pending, true);
   assert.deepEqual(res.body.sources, []);
 });
+
+test("cover albums: buildTrackSources still serves an artist's own album whose title names the artist", () => {
+  const album: CanonicalAlbum = {
+    ...sampleDiscoveryAlbum(),
+    id: "al-cohen-1",
+    artistName: "Leonard Cohen",
+    title: "Songs of Leonard Cohen",
+  };
+  const relCand: SourceCandidate = {
+    title: "Leonard Cohen - Songs of Leonard Cohen (1967) [FLAC]",
+    indexer: "Example Indexer",
+    nzbUrl: "https://indexer.example/api?t=get&id=cohen-1",
+    size: 250_000_000,
+  };
+  const host = makeFakeHost();
+  const cache = new KVCache(host.env);
+  cache.set(`album_v2:${album.id}`, album, 60_000);
+  const now = host.env.now();
+  cache.set(
+    albumCacheKey(album.id),
+    {
+      albumId: album.id,
+      resolvedAt: now,
+      expiresAt: now + 60_000,
+      releases: [{
+        releaseId: `nzb:${relCand.nzbUrl}`,
+        sourceKind: "usenet",
+        qualityTier: "flac",
+        codec: "flac",
+        mime: "audio/flac",
+        label: "FLAC · Usenet",
+        score: 120,
+        candidate: relCand,
+        tracks: Object.fromEntries(
+          album.tracks.map((t, idx) => [t.id, { fileIndex: idx, file: `0${idx + 1} - ${t.title}.flac`, size: 30_000_000, mime: "audio/flac", confidence: 1 }])
+        ),
+      }],
+    },
+    60_000
+  );
+  const settings = {
+    qualityPreference: "flac_preferred" as const,
+    newznabCategories: "3000,3010,3040",
+    videoQualityPreference: "uhd_preferred" as const,
+    concertNewznabCategories: "2000,2040,2045,3020,5000",
+    curatedSize: "standard" as const,
+    enrichMusicBrainz: false,
+  };
+  const catalog = new MusicCatalog(host.env, cache, new DeezerClient(host.env, cache), new MusicBrainzClient(host.env, cache), settings);
+  const resolver = new AlbumResolver(host.env, cache, catalog, settings);
+
+  // Served with albumTitle in hints
+  const withHint = resolver.resolve({ item: trackItemFor(album, 0) });
+  assert.equal(withHint.sources[0]?.id, `nzb:${relCand.nzbUrl}`);
+  // Also served when albumTitle is omitted from item hints/fields (resolved via album_v2 cache)
+  const bareItem = trackItemFor(album, 0);
+  delete (bareItem.hints as Record<string, unknown>).albumTitle;
+  const withoutHint = resolver.resolve({ item: bareItem });
+  assert.equal(withoutHint.sources[0]?.id, `nzb:${relCand.nzbUrl}`);
+});
+
+test("cover albums: artist's own cover-phrased album title with subtitle continuation is not rejected", () => {
+  const r = isRejectedReleaseForRequest(
+    "Leonard Cohen - Songs of Leonard Cohen (Live in London) (2009) [FLAC]",
+    "Songs of Leonard Cohen Live in London",
+    "album",
+    { artistName: "Leonard Cohen" }
+  );
+  assert.equal(r.rejected, false);
+});
+
+test("cover albums: diacritics are folded and Various Artists is never treated as a covered artist", () => {
+  assert.equal(
+    isRejectedReleaseForRequest("Other Singer Sings Beyoncé (2020) [FLAC]", "Renaissance", "album", {
+      artistName: "Beyoncé",
+    }).rejected,
+    true
+  );
+  assert.equal(
+    isRejectedReleaseForRequest("Other Singer Sings Björk - Homogenic [FLAC]", "Homogenic", "album", {
+      artistName: "Björk",
+    }).rejected,
+    true
+  );
+  assert.equal(
+    isRejectedReleaseForRequest("Sampler Sings Various Artists (2020) [FLAC]", "Soundtrack", "album", {
+      artistName: "Various Artists",
+    }).rejected,
+    false
+  );
+});
