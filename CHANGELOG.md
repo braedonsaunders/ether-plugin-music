@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.4.11
+
+- Scene-FTP starts tracks faster. A track you have played before starts in about a second, and a new album no longer waits on slow file matching.
+- Scene-FTP prefers lossless: Music plays a FLAC release whenever one has the track.
+- New releases shows only albums that are out now, with real cover art, title and artist.
+- Music removes the old "New Release" tag from your library, so nothing can bring back unreleased or blank albums.
+
 ## 0.4.10
 
 - Fix Scene-FTP search so Music can find and play matching releases.
