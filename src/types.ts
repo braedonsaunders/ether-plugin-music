@@ -329,6 +329,7 @@ export interface CanonicalAlbum {
   artistName: string;
   title: string;
   releaseDate: string;
+  sourceReleaseDate?: string;
   year: number;
   releaseType: ReleaseType;
   genres: string[];

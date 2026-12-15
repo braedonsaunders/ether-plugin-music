@@ -123,6 +123,14 @@ function cleanArtUrl(url?: string): string {
   return s;
 }
 
+function albumCovers(album: DeezerAlbumSummary): [string, string] {
+  // The API image redirect can serve stock artwork even when an album has no cover.
+  const directCover = /\/album\/\d+\/image(?:[/?#]|$)/i.test(album.cover || "") ? "" : cleanArtUrl(album.cover);
+  const thumb = cleanArtUrl(album.cover_big) || cleanArtUrl(album.cover_medium) ||
+    cleanArtUrl(album.cover_small) || directCover;
+  return [cleanArtUrl(album.cover_xl) || thumb, thumb];
+}
+
 function makeArt(xl?: string, big?: string): KindArtRef[] {
   const art: KindArtRef[] = [];
   const cxl = cleanArtUrl(xl);
@@ -336,14 +344,19 @@ export class MusicCatalog {
     // 6-hour change bucket matching sync.refresh: "6h"
     // v6: container expand on open (artist/album) + drop upstream nb_album childCount on artists.
     const sixHours = Math.floor(this.env.now() / (6 * HOUR_MS));
-    return `v6-${sixHours}`;
+    return `v6-recent-${sixHours}`;
   }
 
-  private isRecentRelease(unixSec: number): boolean {
-    if (!unixSec) return false;
-    const nowSec = Math.floor(this.env.now() / 1000);
-    // Releases within the last 365 days qualify for New Releases (with newest sorted first).
-    return nowSec - unixSec <= 365 * 86400 && unixSec <= nowSec + 30 * 86400;
+  private isRecentRelease(date: string | undefined): boolean {
+    if (!date || !/^\d{4}-\d{2}-\d{2}$/.test(date)) return false;
+    const { unixSec } = parseReleaseDate(date);
+    if (!unixSec || new Date(unixSec * 1000).toISOString().slice(0, 10) !== date) return false;
+
+    // Compare calendar dates in the server's timezone. The catalog timestamp is UTC.
+    const now = new Date(this.env.now());
+    const today = Date.UTC(now.getFullYear(), now.getMonth(), now.getDate());
+    const age = today - unixSec * 1000;
+    return age >= 0 && age <= 365 * DAY_MS;
   }
 
   /**
@@ -640,24 +653,30 @@ export class MusicCatalog {
     const albumId = albumExternalId(deezerAlbumId);
     const metaKey = `album_v2:${albumId}`;
     const existing = this.cache.get<CanonicalAlbum>(metaKey);
-    if (existing && existing.tracks.length > 0 && (!extra.requireTrackDetails || existing.tracks.some((t) => Boolean(t.isrc)))) {
+    const usableCachedAlbum = existing && existing.tracks.length > 0 &&
+      (!extra.requireTrackDetails || existing.tracks.some((t) => Boolean(t.isrc))) ? existing : null;
+    const needsShelfMetadata = existing && extra.allowMusicBrainz &&
+      this.isRecentRelease(existing.sourceReleaseDate ?? existing.releaseDate) &&
+      (existing.sourceReleaseDate === undefined ||
+        (this.settings.enrichMusicBrainz && makeArt(existing.coverXL, existing.coverBig).length === 0));
+    if (usableCachedAlbum && !needsShelfMetadata) {
       // Merge any newly discovered curation tags without refetching upstream.
       if (extra.extraCuration && extra.extraCuration.length > 0) {
-        const merged = uniqueStrings([...existing.curation, ...extra.extraCuration]);
-        if (merged.length !== existing.curation.length) {
-          existing.curation = merged;
-          this.cache.set(metaKey, existing, 7 * DAY_MS);
+        const merged = uniqueStrings([...usableCachedAlbum.curation, ...extra.extraCuration]);
+        if (merged.length !== usableCachedAlbum.curation.length) {
+          usableCachedAlbum.curation = merged;
+          this.cache.set(metaKey, usableCachedAlbum, 7 * DAY_MS);
         }
       }
-      return existing;
+      return usableCachedAlbum;
     }
 
     const startMs = this.env.now();
     const requestTimeout = extra.timeoutMs && extra.timeoutMs > 0 ? extra.timeoutMs : 4000;
     const albumTimeout = Math.min(requestTimeout, (extra.deadlineMs ?? Infinity) - startMs);
-    if (albumTimeout <= 0) return null;
+    if (albumTimeout <= 0) return usableCachedAlbum;
     const detail = this.dz.getAlbum(deezerAlbumId, albumTimeout);
-    if (!detail || !detail.title || !detail.artist?.id) return null;
+    if (!detail || !detail.title || !detail.artist?.id) return usableCachedAlbum;
 
     // Embedded tracks.data avoids a 2nd API call for standard albums (Deezer embeds up to 25);
     // fetch /album/{id}/tracks for larger/multi-disc albums or when exact disc/ISRC is requested.
@@ -674,19 +693,21 @@ export class MusicCatalog {
     );
     const detailedTracks = needTrackEndpoint && trackTimeout > 0 ? this.dz.getAlbumTracks(deezerAlbumId, 100, trackTimeout) : [];
     const rawTracks: DeezerTrack[] = detailedTracks.length > 0 ? detailedTracks : embedded;
-    if (rawTracks.length === 0 || (extra.deadlineMs !== undefined && rawTracks.length < (detail.nb_tracks || 0))) return null;
+    if (rawTracks.length === 0 || (extra.deadlineMs !== undefined && rawTracks.length < (detail.nb_tracks || 0))) {
+      return usableCachedAlbum;
+    }
 
     const artistId = artistExternalId(detail.artist.id);
-    const artistName = detail.artist.name || "Unknown Artist";
-    let releaseDate = detail.release_date || "";
-    let { year, unixSec } = parseReleaseDate(releaseDate);
+    const artistName = detail.artist.name?.trim() || this.dz.getCachedArtist(detail.artist.id)?.name || "Unknown Artist";
+    const sourceReleaseDate = detail.release_date || "";
+    let releaseDate = sourceReleaseDate;
+    let { year } = parseReleaseDate(releaseDate);
 
     // Optional non-blocking MusicBrainz enrichment (respects <= 1 req/s KV gate).
     let releaseGroupMbid: string | undefined;
     let mbPrimary: string | undefined;
     let mbSecondary: string[] | undefined;
-    let coverXL = detail.cover_xl || detail.cover_big || "";
-    let coverBig = detail.cover_big || detail.cover_medium || coverXL;
+    let [coverXL, coverBig] = albumCovers(detail);
 
     if (extra.allowMusicBrainz && this.settings.enrichMusicBrainz) {
       const mbInfo = this.mb.lookupReleaseGroup(artistName, detail.title);
@@ -700,10 +721,9 @@ export class MusicCatalog {
           if (mbParsed.year > 0 && (year === 0 || mbParsed.year < year)) {
             year = mbParsed.year;
             releaseDate = mbInfo.firstReleaseDate;
-            unixSec = mbParsed.unixSec;
           }
         }
-        if (!coverXL) {
+        if (!coverXL && !coverBig) {
           const caa = this.mb.getCoverArt(mbInfo.releaseGroupMbid);
           if (caa?.front1200) coverXL = caa.front1200;
           if (caa?.front500) coverBig = caa.front500;
@@ -762,14 +782,8 @@ export class MusicCatalog {
     // Sort tracks cleanly by (disc, trackNumber).
     tracks.sort((a, b) => (a.disc - b.disc) || (a.trackNumber - b.trackNumber));
 
-    const curation: string[] = [...(extra.extraCuration || [])].filter((tag) => {
-      // Never tag compilations as "New Release" (e.g. posthumous Legacy greatest-hits packages).
-      if (tag === "New Release" && releaseType === "compilation") return false;
-      return true;
-    });
-    if (this.isRecentRelease(unixSec) && (releaseType === "album" || releaseType === "ep")) {
-      curation.push("New Release");
-    }
+    const curation = [...(usableCachedAlbum?.curation || []), ...(extra.extraCuration || [])]
+      .filter((tag) => tag !== "New Release");
     if (
       releaseType === "album" &&
       year > 0 &&
@@ -792,6 +806,7 @@ export class MusicCatalog {
       artistName,
       title: detail.title,
       releaseDate,
+      sourceReleaseDate,
       year,
       releaseType,
       genres,
@@ -819,6 +834,18 @@ export class MusicCatalog {
     const decade = decadeOfYear(effectiveYear);
     const rating = popularityToRating(album.fans, chartBonus + (album.curation.includes("Charting") ? 0.5 : 0));
 
+    const art = makeArt(album.coverXL, album.coverBig);
+    const curation = album.curation.filter((tag) => tag !== "New Release" && tag !== "Recent Release");
+    // Legacy MusicBrainz-enriched entries may have lost the source edition's release date.
+    const sourceDate = album.sourceReleaseDate ?? (album.releaseGroupMbid ? "" : album.releaseDate);
+    const artistName = album.artistName.trim();
+    const hasIdentity = album.title.trim() && artistName && !/^(?:unknown artist|artist(?: \d+)?)$/i.test(artistName);
+    if (hasIdentity && art.length > 0 && this.isRecentRelease(sourceDate) &&
+        (album.releaseType === "album" || album.releaseType === "ep") &&
+        album.tracks.some((track) => track.deezerTrackId > 0 && track.title.trim())) {
+      curation.push("Recent Release");
+    }
+
     const summaryParts: string[] = [];
     summaryParts.push(album.artistName);
     if (effectiveYear > 0) summaryParts.push(String(effectiveYear));
@@ -830,7 +857,7 @@ export class MusicCatalog {
     const fields: Record<string, unknown> = {
       genres: album.genres,
       decade,
-      curation: album.curation,
+      curation,
       releaseType: album.releaseType,
       popularity: album.fans,
       artistName: album.artistName,
@@ -855,7 +882,7 @@ export class MusicCatalog {
       rating,
       childCount: album.trackCount,
       leafCount: album.trackCount,
-      art: makeArt(album.coverXL, album.coverBig),
+      art,
       fields,
       hints: {
         albumId: album.id,
@@ -870,7 +897,7 @@ export class MusicCatalog {
         upc: album.upc,
         releaseGroupMbid: album.releaseGroupMbid,
       },
-      etag: `al4-${album.deezerAlbumId}-${album.trackCount}-${album.curation.length}-${safeIndex}`,
+      etag: `al5-${album.deezerAlbumId}-${album.trackCount}-${curation.join(",")}-${safeIndex}`,
     };
   }
 
@@ -971,9 +998,7 @@ export class MusicCatalog {
       for (const cid of seedEntry.chartAlbumIds) {
         if (chosen.length >= maxAlbums) break;
         const known = byId.get(cid);
-        const cur: string[] = ["Charting"];
-        if (seedEntry.newReleaseAlbumIds.includes(cid)) cur.push("New Release");
-        addAlbum(cid, known?.title || String(cid), cur);
+        addAlbum(cid, known?.title || String(cid), ["Charting"]);
       }
     }
 
@@ -998,12 +1023,10 @@ export class MusicCatalog {
       });
     const newest = originalByDate[0];
     if (newest && chosen.length < maxAlbums) {
-      const { unixSec } = parseReleaseDate(newest.release_date);
       // Avoid putting low-fan vault/archival drops ahead of a classic artist's iconic studio albums.
-      const isStrongRecent = this.isRecentRelease(unixSec) && (!seedEntry?.classic || (newest.fans || 0) >= 25_000);
+      const isStrongRecent = this.isRecentRelease(newest.release_date) && (!seedEntry?.classic || (newest.fans || 0) >= 25_000);
       if (isStrongRecent || !seedEntry?.classic) {
-        const cur = this.isRecentRelease(unixSec) ? ["New Release"] : [];
-        addAlbum(newest.id, newest.title, cur);
+        addAlbum(newest.id, newest.title, []);
       }
     }
 
@@ -1799,9 +1822,6 @@ export class MusicCatalog {
     if (genres.length === 0) genres.push("Pop");
 
     const curation: string[] = [];
-    if (this.isRecentRelease(unixSec) && (releaseType === "album" || releaseType === "ep")) {
-      curation.push("New Release");
-    }
     if (releaseType === "album" && year > 0 && year <= 2016 && (artist.classic || (al.fans || 0) >= 80_000)) {
       curation.push("Classic");
     }
@@ -1814,8 +1834,7 @@ export class MusicCatalog {
       summaryParts.push(genres[0]);
     }
 
-    const coverXL = al.cover_xl || al.cover_big || "";
-    const coverBig = al.cover_big || al.cover_medium || coverXL;
+    const [coverXL, coverBig] = albumCovers(al);
 
     const fields: Record<string, unknown> = {
       genres,

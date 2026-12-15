@@ -26,6 +26,9 @@ function slimAlbumSummary(al: DeezerAlbumSummary): DeezerAlbumSummary {
   const out: DeezerAlbumSummary = { id: al.id, title: al.title };
   if (al.cover_xl) out.cover_xl = al.cover_xl;
   if (al.cover_big) out.cover_big = al.cover_big;
+  if (al.cover_medium) out.cover_medium = al.cover_medium;
+  if (al.cover_small) out.cover_small = al.cover_small;
+  if (al.cover) out.cover = al.cover;
   if (typeof al.genre_id === "number") out.genre_id = al.genre_id;
   if (typeof al.fans === "number") out.fans = al.fans;
   if (al.release_date) out.release_date = al.release_date;
@@ -90,6 +93,8 @@ export interface DeezerArtist {
 export interface DeezerAlbumSummary {
   id: number;
   title: string;
+  cover?: string;
+  cover_small?: string;
   cover_medium?: string;
   cover_big?: string;
   cover_xl?: string;
