@@ -23,7 +23,7 @@ import type {
   VerifiedConcertRelease,
   VideoQualityPreference,
 } from "./types.ts";
-import { WebDAVSource } from "./webdav.ts";
+import { WebDAVSource, type VerifiedSceneFolder } from "./webdav.ts";
 import { KVCache, HOUR_MS, rethrowHostFault } from "./kv.ts";
 import { MusicCatalog, parseNumericId, albumExternalId, recordingOf } from "./catalog.ts";
 import type { QobuzSource } from "./qobuz.ts";
@@ -1486,6 +1486,12 @@ export function matchConcertReleaseFiles(
   };
 }
 
+interface SceneResolveTiming {
+  cacheMs: number;
+  catalogueMs: number;
+  matchingMs: number;
+}
+
 export class AlbumResolver {
   private env: HostEnv;
   private cache: KVCache;
@@ -1495,6 +1501,7 @@ export class AlbumResolver {
   private webdav?: WebDAVSource;
   /** Time left on the current /resolve call when Ether said so (X-Ether-Deadline), else undefined. */
   private callBudgetMs: number | undefined;
+  readonly resolveTrace: string[] = [];
 
   constructor(
     env: HostEnv,
@@ -1536,6 +1543,7 @@ export class AlbumResolver {
 
   resolve(req: KindResolveRequest, budgetMs?: number): KindResolveResponse {
     this.callBudgetMs = budgetMs;
+    this.resolveTrace.length = 0;
     const item = req.item;
     if (!item || !item.id) return { sources: [] };
 
@@ -1587,14 +1595,18 @@ export class AlbumResolver {
       if (source === "webdav") {
         const normal = !skipWebDAV && (!req.source || req.source === WebDAVSource.id);
         const duplicate = !skipDuplicate && (!req.source || req.source === WebDAVSource.duplicateId);
+        const startedAt = this.env.now();
         if ((normal || duplicate) && item.level === "track" && this.webdav?.start(budgetMs)) {
-          const startedAt = this.env.now();
-          const sources = this.resolveWebDAV(item, this.webdav, normal, duplicate);
-          this.env.log(
-            "info",
+          const startMs = this.env.now() - startedAt;
+          const timing: SceneResolveTiming = { cacheMs: 0, catalogueMs: 0, matchingMs: 0 };
+          const sources = this.resolveWebDAV(item, this.webdav, normal, duplicate, timing);
+          this.resolveTrace.push(
             `Scene-FTP resolve took ${this.env.now() - startedAt} ms, search ${this.webdav.searchMs} ms, ` +
-              `PROPFIND ${this.webdav.folderListingMs} ms in ${this.webdav.folderListingRequests} requests.`,
+              `PROPFIND ${this.webdav.folderListingMs} ms in ${this.webdav.folderListingRequests} requests. ` +
+              `Start ${startMs} ms (credentials ${this.webdav.credentialMs} ms), session ${this.webdav.sessionMs} ms, ` +
+              `cache ${timing.cacheMs} ms, catalogue ${timing.catalogueMs} ms, matching ${timing.matchingMs} ms.`,
           );
+          if (this.webdav.chosenFolder) this.resolveTrace.push(this.webdav.chosenFolder);
           if (sources.length) return { sources, ttlSec: 60 };
           const backoff = this.webdav.feedLookupBackoff;
           const missingUntil = this.webdav.missingFolderUntil;
@@ -1606,16 +1618,20 @@ export class AlbumResolver {
           sceneSkipReason = this.webdav.searchSkipReason ?? (missingUntil
             ? "Scene-FTP was skipped because it could not find the release folder."
             : backoff ? "Scene-FTP was skipped because its search is temporarily unavailable." : undefined);
-          if (sceneSkipReason) this.env.log("info", sceneSkipReason, item.id);
+          if (sceneSkipReason) this.resolveTrace.push(sceneSkipReason);
         }
       } else if (source === "qobuz") {
         if (!skipQobuz && item.level === "track" &&
           (!req.source || req.source === "qobuz" || requestedDirect === "webdav")) {
+          const startedAt = this.env.now();
           const match = this.qobuz?.resolve(item, this.settings.qobuzQuality ?? "best");
+          this.resolveTrace.push(`Qobuz resolve took ${this.env.now() - startedAt} ms.`);
           if (match) return withSceneSkip({ sources: [match] });
         }
       } else if (this.releaseSources.length) {
+        const startedAt = this.env.now();
         const response = this.resolveTrackReleases(item, excluded, hostRefused);
+        this.resolveTrace.push(`Music release resolve took ${this.env.now() - startedAt} ms.`);
         if (response.pending || response.sources.length || req.source) return withSceneSkip(response);
         empty = response;
       }
@@ -1690,23 +1706,35 @@ export class AlbumResolver {
     webdav: WebDAVSource,
     normal: boolean,
     duplicate: boolean,
+    timing: SceneResolveTiming,
   ): PlayableSource[] {
     const albumId = String(item.parentId || item.hints?.albumId || "");
     if (!albumId) return [];
+    const pref = this.settings.qualityPreference;
+    const selection = `${pref}:${Number(normal)}:${Number(duplicate)}`;
+    const cacheAt = this.env.now();
+    const cachedFolders = webdav.cachedAlbumFolders(albumId, selection);
+    const verified = webdav.cachedTrackSources(cachedFolders, item.id);
+    timing.cacheMs += this.env.now() - cacheAt;
+    if (verified.length) return verified;
+
+    const albumAt = this.env.now();
     let album = this.cache.get<CanonicalAlbum>(`album_v2:${albumId}`);
+    timing.cacheMs += this.env.now() - albumAt;
     if (!album?.tracks.length) {
       const catalogId = Number(item.hints?.deezerAlbumId) || parseNumericId(albumId, "al-");
       if (catalogId <= 0) return [];
+      const catalogueAt = this.env.now();
       try {
-        album = this.catalog.loadCanonicalAlbum(catalogId, { deadlineMs: this.env.now() + 400 });
+        album = this.catalog.loadCanonicalAlbum(catalogId, { deadlineMs: catalogueAt + 400 });
       } catch {
         return [];
+      } finally {
+        timing.catalogueMs += this.env.now() - catalogueAt;
       }
     }
     const track = album?.tracks.find((candidate) => candidate.id === item.id);
     if (!album || !track) return [];
-    const pref = this.settings.qualityPreference;
-    const selection = `${pref}:${Number(normal)}:${Number(duplicate)}`;
     type Folder = ReturnType<WebDAVSource["folders"]>[number];
     const attempted = new Set<string>();
     const sameRelease = (folder: Folder) => folder.path.replace(/-FTP\/$/i, "/");
@@ -1725,18 +1753,31 @@ export class AlbumResolver {
           sameRelease(a.folder).localeCompare(sameRelease(b.folder)) ||
           Number(isDuplicate(a.folder)) - Number(isDuplicate(b.folder)));
 
-      const matches: Array<{ folder: Folder; source: PlayableSource; score: number }> = [];
+      const matches: Array<{
+        folder: Folder;
+        source: PlayableSource;
+        score: number;
+        files: ReturnType<WebDAVSource["files"]>;
+        tracks: AlbumFileMatchResult["tracks"];
+      }> = [];
       for (const { folder, score } of ranked.slice(0, 3)) {
         attempted.add(folder.path);
-        const files = webdav.files(folder, requireHead);
+        const cachedAt = this.env.now();
+        const cachedFiles = webdav.cachedFiles(folder);
+        timing.cacheMs += this.env.now() - cachedAt;
+        const files = cachedFiles ?? (fromAlbumCache ? [] : webdav.files(folder, requireHead));
         if (!files.length) continue;
+        const matchAt = this.env.now();
         const match = matchAlbumReleaseFiles(album, folder.title, files, pref);
+        timing.matchingMs += this.env.now() - matchAt;
         const index = match.matched ? match.tracks[item.id]?.fileIndex : undefined;
         if (index === undefined || !files[index]) continue;
         matches.push({
           folder,
           source: webdav.source(files[index], track.durationSec, isDuplicate(folder)),
           score: score + match.quality.points + match.averageConfidence,
+          files,
+          tracks: match.tracks,
         });
         if (firstMatch) break;
       }
@@ -1749,12 +1790,23 @@ export class AlbumResolver {
       const ordered = matches
         .filter((match) => sameRelease(match.folder) === sameRelease(best.folder))
         .sort((a, b) => Number(isDuplicate(a.folder)) - Number(isDuplicate(b.folder)));
-      if (!fromAlbumCache) webdav.rememberAlbumFolders(albumId, selection, ordered.map((match) => match.folder));
-      this.env.log("info", "Scene-FTP chose release folder", ordered[0].folder.path, fromAlbumCache ? "cached" : "matched");
+      const cacheEntries: VerifiedSceneFolder[] = ordered.map(({ folder, files, tracks }) => {
+        const verifiedTracks: VerifiedSceneFolder["tracks"] = {};
+        for (const canonical of album.tracks) {
+          const index = tracks[canonical.id]?.fileIndex;
+          if (index === undefined || !files[index]) continue;
+          verifiedTracks[canonical.id] = {
+            index, path: files[index].path, size: files[index].size, durationSec: canonical.durationSec,
+          };
+        }
+        return { ...folder, tracks: verifiedTracks };
+      });
+      webdav.rememberAlbumFolders(albumId, selection, cacheEntries);
+      webdav.chooseFolder(ordered[0].folder, fromAlbumCache ? "cached listing" : "matched");
       return ordered.map((match) => match.source);
     };
 
-    const cached = matchFolders(webdav.cachedAlbumFolders(albumId, selection), false, false, true);
+    const cached = matchFolders(cachedFolders, false, false, true);
     if (cached.length) return cached;
     const fromFeed = matchFolders(webdav.folders(album), false, true);
     if (fromFeed.length || !webdav.feedLookupBackoff) return fromFeed;

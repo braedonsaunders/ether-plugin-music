@@ -150,6 +150,10 @@ interface Folder {
   title: string;
 }
 
+export interface VerifiedSceneFolder extends Folder {
+  tracks: Record<string, { index: number; path: string; size: number; durationSec: number }>;
+}
+
 interface AudioFile extends ReleaseFile {
   url: string;
 }
@@ -258,7 +262,10 @@ export class WebDAVSource {
   missingFolderUntil?: number;
   searchSkipReason?: string;
   searchRetryAt?: number;
+  chosenFolder?: string;
   searchMs = 0;
+  credentialMs = 0;
+  sessionMs = 0;
   folderListingMs = 0;
   folderListingRequests = 0;
 
@@ -345,7 +352,10 @@ export class WebDAVSource {
     this.missingFolderUntil = undefined;
     this.searchSkipReason = undefined;
     this.searchRetryAt = undefined;
+    this.chosenFolder = undefined;
     this.searchMs = 0;
+    this.credentialMs = 0;
+    this.sessionMs = 0;
     this.folderListingMs = 0;
     this.folderListingRequests = 0;
     if (
@@ -360,7 +370,9 @@ export class WebDAVSource {
     )
       return false;
     try {
+      const secretAt = this.env.now();
       const password = this.env.secret?.get("webdavPassword");
+      this.credentialMs += this.env.now() - secretAt;
       if (!password) return false;
       this.authorization = basicAuth(this.username, password);
       // Reserve time for the resolver's ordinary sources when the share misses.
@@ -430,6 +442,7 @@ export class WebDAVSource {
       return;
     } finally {
       if (listing) this.folderListingMs += this.env.now() - startedAt;
+      if (/\/api\/auth\/(?:login|session)$/.test(req.url)) this.sessionMs += this.env.now() - startedAt;
     }
   }
 
@@ -448,7 +461,9 @@ export class WebDAVSource {
   }
 
   private readSession(): SearchSession | undefined {
+    const startedAt = this.env.now();
     const raw = this.env.secret?.get(SESSION_SECRET);
+    this.sessionMs += this.env.now() - startedAt;
     if (!raw) return;
     try {
       const session = JSON.parse(raw) as SearchSession;
@@ -510,7 +525,7 @@ export class WebDAVSource {
       }
       this.env.log("info", `Scene-FTP search ${JSON.stringify(terms)}: ${httpStatus(response?.status)}, results ${resultCount ?? "unavailable"}. ${url.slice(url.indexOf("?"))}`);
       if (resultNames?.length) {
-        this.env.log("info", "Scene-FTP search results", boundedUtf8(resultNames.join(" | "), 2048));
+        this.env.log("info", `Scene-FTP search results ${boundedUtf8(resultNames.join(" | "), 2048)}`);
       }
       const signIn = attempt ?? this.lastSignIn();
       this.env.log("debug", `Scene-FTP search diagnostics: login ${httpStatus(signIn?.loginStatus)}, session ${httpStatus(signIn?.sessionStatus)}, cookie present; JSON keys ${bodyKeys?.join(", ") || "none"}; body ${bodyPreview ?? "unavailable"}`);
@@ -781,14 +796,35 @@ export class WebDAVSource {
     return this.scope + ":folder:v2:" + md5(safePath(path) ?? path);
   }
 
-  cachedAlbumFolders(albumId: string, selection: string): Folder[] {
-    const folders = this.cache.get<Folder[]>(this.albumFolderPrefix(albumId) + selection);
-    return folders?.filter((folder) =>
-      this.cache.get<{ files: AudioFile[] }>(this.folderListingKey(folder.path))?.files?.length) ?? [];
+  cachedAlbumFolders(albumId: string, selection: string): Array<Folder | VerifiedSceneFolder> {
+    return this.cache.get<Array<Folder | VerifiedSceneFolder>>(this.albumFolderPrefix(albumId) + selection) ?? [];
   }
 
-  rememberAlbumFolders(albumId: string, selection: string, folders: Folder[]): void {
+  cachedFiles(folder: Folder): AudioFile[] | undefined {
+    const listing = this.cache.get<{ files: AudioFile[]; missingUntil?: number }>(this.folderListingKey(folder.path));
+    if (listing?.missingUntil) this.noteMissingFolder(listing.missingUntil);
+    return listing?.files;
+  }
+
+  cachedTrackSources(folders: Array<Folder | VerifiedSceneFolder>, trackId: string): PlayableSource[] {
+    const sources: PlayableSource[] = [];
+    for (const folder of folders) {
+      const track = "tracks" in folder ? folder.tracks[trackId] : undefined;
+      if (!track) continue;
+      const file = this.cachedFiles(folder)?.[track.index];
+      if (file?.path !== track.path || file.size !== track.size) continue;
+      if (sources.length === 0) this.chooseFolder(folder, "verified track cache");
+      sources.push(this.source(file, track.durationSec, /-FTP$/i.test(folder.title)));
+    }
+    return sources;
+  }
+
+  rememberAlbumFolders(albumId: string, selection: string, folders: VerifiedSceneFolder[]): void {
     this.cache.set(this.albumFolderPrefix(albumId) + selection, folders, DAY_MS);
+  }
+
+  chooseFolder(folder: Folder, method: string): void {
+    this.chosenFolder = `Scene-FTP chose release folder ${folder.path} (${method}).`;
   }
 
   files(folder: Folder, requireHead = false): AudioFile[] {
@@ -870,11 +906,14 @@ export class WebDAVSource {
     durationSec: number,
     duplicate: boolean,
   ): PlayableSource {
+    const flac = /\.flac$/i.test(file.path);
+    const codec = flac ? "flac" : "mp3";
     return {
       id: duplicate ? WebDAVSource.duplicateId : SOURCE_ID,
       label: "Scene-FTP",
       pattern: "range",
-      mime: /\.flac$/i.test(file.path) ? "audio/flac" : "audio/mpeg",
+      mime: flac ? "audio/flac" : "audio/mpeg",
+      mediaFacts: { container: codec, codec },
       url: file.url,
       httpBasicAuth: {
         addressSetting: "webdavAddress",

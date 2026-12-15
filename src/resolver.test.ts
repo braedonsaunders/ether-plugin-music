@@ -237,15 +237,23 @@ test("Scene-FTP skips stale search paths and plays only exact hrefs from the rel
   const handle = createHandler(env);
   const resolve = (trackIndex = 0) => handle({
     method: "POST", path: "/ether/v1/kinds/music/resolve", body: { item: trackItemFor(album, trackIndex) },
-  }).body as { sources: Array<{ url: string }>; reason?: string };
+  }).body as { sources: Array<{ url: string; mediaFacts?: { codec?: string; container?: string } }>; reason?: string };
 
   assert.equal(resolve().sources[0]?.url, origin + file);
   assert.equal(resolve().sources[0]?.url, origin + file);
   assert.deepEqual(listed.sort(), [origin + stale, origin + live].sort());
   assert.ok(logs.some((line) => line.includes("search 420 ms, PROPFIND 320 ms in 2 requests")));
   now += 23 * 3_600_000;
-  assert.equal(resolve(1).sources[0]?.url, origin + live + "2_Aerodynamic.mp3");
+  cache.delete(`album_v2:${album.id}`);
+  const warmLog = logs.length;
+  const next = resolve(1).sources[0];
+  assert.equal(next?.url, origin + live + "2_Aerodynamic.mp3");
+  assert.deepEqual(next?.mediaFacts, { container: "mp3", codec: "mp3" });
   assert.equal(listed.length, 2);
+  assert.ok(logs.slice(warmLog).some((line) => line.includes("KV reads 0 ms in 3 calls")));
+  assert.ok(logs.slice(warmLog).some((line) => line.includes(live) && line.includes("verified track cache")));
+  assert.ok(logs.slice(warmLog).some((line) => line.includes("catalogue 0 ms, matching 0 ms")));
+  cache.set(`album_v2:${album.id}`, album, 48 * 3_600_000);
   assert.ok(logs.some((line) => line.includes("search 0 ms, PROPFIND 0 ms in 0 requests")));
 
   available = false;

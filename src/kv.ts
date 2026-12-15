@@ -206,10 +206,28 @@ function isBulkyArtistAlbumsPageKey(k: string): boolean {
 
 export class KVCache {
   private env: HostEnv;
+  private readonly kv: HostEnv["kv"];
+  readonly timing = { reads: 0, readMs: 0, writes: 0, writeMs: 0 };
   private mem = new Map<string, { v: unknown; exp: number }>();
 
-  constructor(env: HostEnv) {
+  constructor(env: HostEnv, measure = false) {
     this.env = env;
+    this.kv = measure ? {
+      get: (key) => this.measureKV("read", () => env.kv.get(key)),
+      put: (key, value) => this.measureKV("write", () => env.kv.put(key, value)),
+      delete: (key) => this.measureKV("write", () => env.kv.delete(key)),
+      list: (prefix) => this.measureKV("read", () => env.kv.list(prefix)),
+    } : env.kv;
+  }
+
+  private measureKV<T>(kind: "read" | "write", call: () => T): T {
+    const startedAt = this.env.now();
+    try {
+      return call();
+    } finally {
+      this.timing[kind === "read" ? "reads" : "writes"]++;
+      this.timing[kind === "read" ? "readMs" : "writeMs"] += this.env.now() - startedAt;
+    }
   }
 
   get<T>(key: string, options?: { memOnly?: boolean; fresh?: boolean }): T | null {
@@ -223,7 +241,7 @@ export class KVCache {
     }
     if (options?.memOnly) return null;
     try {
-      const raw = this.env.kv.get(key);
+      const raw = this.kv.get(key);
       if (!raw) return null;
       const parsed = JSON.parse(raw) as CacheEnvelope<T>;
       if (!parsed || typeof parsed.exp !== "number") return null;
@@ -243,7 +261,7 @@ export class KVCache {
     if (hit) return hit.v as T;
     if (options?.memOnly) return null;
     try {
-      const raw = this.env.kv.get(key);
+      const raw = this.kv.get(key);
       if (!raw) return null;
       const parsed = JSON.parse(raw) as CacheEnvelope<T>;
       return parsed && "v" in parsed ? parsed.v : null;
@@ -260,14 +278,14 @@ export class KVCache {
     if (options?.persist === false) return;
     const payload = JSON.stringify(envObj);
     try {
-      this.env.kv.put(key, payload);
+      this.kv.put(key, payload);
     } catch (err) {
       rethrowHostFault(err);
       if (isQuotaError(err)) {
         const evicted = this.evictForSpace(64, key);
         if (evicted > 0) {
           try {
-            this.env.kv.put(key, payload);
+            this.kv.put(key, payload);
             this.env.log("info", `kv: reclaimed ${evicted} stale/bulky keys after quota_exceeded`);
             return;
           } catch (retryErr) {
@@ -282,24 +300,26 @@ export class KVCache {
   delete(key: string): void {
     this.mem.delete(key);
     try {
-      this.env.kv.delete(key);
+      this.kv.delete(key);
     } catch (err) {
       rethrowHostFault(err);
       // ignore
     }
   }
 
-  purgeLegacySceneIndex(): void {
+  purgeLegacySceneIndex(): boolean {
     const marker = "scene-ftp:legacy-index-removed:v2";
-    if (this.get<boolean>(marker)) return;
+    if (this.get<boolean>(marker)) return true;
     this.delete("scene-ftp:legacy-index-removed");
     const prefix = "scene-ftp:index:";
-    const keys = this.env.kv.list(prefix).filter((key) => key.startsWith(prefix));
+    const keys = this.kv.list(prefix).filter((key) => key.startsWith(prefix));
     for (const key of keys) this.delete(key);
-    if (!this.env.kv.list(prefix).some((key) => key.startsWith(prefix))) {
+    if (!this.kv.list(prefix).some((key) => key.startsWith(prefix))) {
       this.set(marker, true, 30 * DAY_MS);
       if (keys.length) this.env.log("info", "Scene-FTP removed its obsolete folder index.");
+      return true;
     }
+    return false;
   }
 
   /**
@@ -312,7 +332,7 @@ export class KVCache {
     const tryDelete = (k: string): boolean => {
       if (!k || k === keepKey || k.startsWith("rl:")) return false;
       try {
-        this.env.kv.delete(k);
+        this.kv.delete(k);
         this.mem.delete(k);
         deleted++;
         return true;
@@ -324,7 +344,7 @@ export class KVCache {
 
     const listSafe = (prefix: string): string[] => {
       try {
-        return this.env.kv.list(prefix);
+        return this.kv.list(prefix);
       } catch (err) {
         rethrowHostFault(err);
         return [];
@@ -371,7 +391,7 @@ export class KVCache {
       for (const k of albumKeys) {
         if (deleted >= maxDeletes) return deleted;
         try {
-          const raw = this.env.kv.get(k);
+          const raw = this.kv.get(k);
           if (raw) {
             const parsed = JSON.parse(raw) as CacheEnvelope<unknown>;
             if (typeof parsed?.exp === "number" && parsed.exp <= now) {
@@ -402,7 +422,7 @@ export class KVCache {
     let deleted = 0;
     const listSafe = (prefix: string): string[] => {
       try {
-        return this.env.kv.list(prefix);
+        return this.kv.list(prefix);
       } catch (err) {
         rethrowHostFault(err);
         return [];
@@ -411,7 +431,7 @@ export class KVCache {
 
     const deleteKey = (k: string): void => {
       try {
-        this.env.kv.delete(k);
+        this.kv.delete(k);
         this.mem.delete(k);
         deleted++;
       } catch (err) {
@@ -462,7 +482,7 @@ export class KVCache {
     const cooldownUntil = this.getNumber(bucketKey + ":cooldown");
     if (cooldownUntil > now) return false;
 
-    const raw = this.env.kv.get(bucketKey + ":win");
+    const raw = this.kv.get(bucketKey + ":win");
     let stamps: number[] = [];
     if (raw) {
       try {
@@ -479,7 +499,7 @@ export class KVCache {
     }
     stamps.push(now);
     try {
-      this.env.kv.put(bucketKey + ":win", JSON.stringify(stamps));
+      this.kv.put(bucketKey + ":win", JSON.stringify(stamps));
     } catch (err) {
       rethrowHostFault(err);
     }
@@ -494,7 +514,7 @@ export class KVCache {
     const nextAt = this.getNumber(bucketKey + ":nextAt");
     if (now < nextAt) return false;
     try {
-      this.env.kv.put(bucketKey + ":nextAt", String(now + minIntervalMs));
+      this.kv.put(bucketKey + ":nextAt", String(now + minIntervalMs));
     } catch (err) {
       rethrowHostFault(err);
     }
@@ -503,7 +523,7 @@ export class KVCache {
 
   setCooldown(bucketKey: string, durationMs: number): void {
     try {
-      this.env.kv.put(bucketKey + ":cooldown", String(this.env.now() + durationMs));
+      this.kv.put(bucketKey + ":cooldown", String(this.env.now() + durationMs));
     } catch (err) {
       rethrowHostFault(err);
     }
@@ -511,7 +531,7 @@ export class KVCache {
 
   private getNumber(key: string): number {
     try {
-      const raw = this.env.kv.get(key);
+      const raw = this.kv.get(key);
       if (!raw) return 0;
       const n = Number(raw);
       return Number.isFinite(n) ? n : 0;

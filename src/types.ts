@@ -173,6 +173,16 @@ export interface ReleaseHint {
   cachedOnly?: boolean;
 }
 
+/** Optional audio facts that Ether checks against the opened file. */
+export interface PlayableAudioFacts {
+  container?: string;
+  codec?: string;
+  bitrateKbps?: number;
+  sampleRate?: number;
+  bitDepth?: number;
+  channels?: number;
+}
+
 export interface PlayableSource {
   id: string;
   label?: string;
@@ -180,6 +190,7 @@ export interface PlayableSource {
   mime: string;
   size?: number;
   durationSec?: number;
+  mediaFacts?: PlayableAudioFacts;
   url?: string;
   expiresAt?: number;
   connections?: number;

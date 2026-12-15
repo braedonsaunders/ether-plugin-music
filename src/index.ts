@@ -41,12 +41,18 @@ function queryParam(req: EtherRequest, key: string): string {
 }
 
 export function createHandler(env?: HostEnv, subsonicHost?: () => import("./subsonic.ts").SubsonicHost) {
+  let legacySceneIndexRemoved = false;
   return function handleRequest(req: EtherRequest): EtherResponse {
     const host = env || defaultHostEnv();
+    const startedAt = host.now();
+    const path = String(req.path || "");
+    const resolving = path === "/ether/v1/kinds/music/resolve";
     const rawSettings = req.settings && Object.keys(req.settings).length ? req.settings : host.settings.get();
     const settings = readSettings(host, rawSettings);
-    const cache = new KVCache(host);
-    const path = String(req.path || "");
+    const settingsReadyAt = host.now();
+    const tracing = resolving && settings.playbackSources?.includes("webdav") &&
+      rawSettings["integration.scene-ftp.enabled"] !== false && Boolean(rawSettings.webdavUsername);
+    const cache = new KVCache(host, tracing);
     const isBackgroundSync =
       path === "/ether/v1/kinds/music/browse" || path === "/ether/v1/kinds/music/changes";
     const dz = new DeezerClient(host, cache, isBackgroundSync);
@@ -58,10 +64,11 @@ export function createHandler(env?: HostEnv, subsonicHost?: () => import("./subs
     const resolver = new AlbumResolver(host, cache, catalog, settings, qobuz, webdav);
 
     const body = parseBody(req);
+    const handlerReadyAt = host.now();
 
     try {
-      if (path === "/health" || path === "/ether/health" || path === "/ether/v1/kinds/music/resolve" ||
-        path === "/ether/v1/setup/test-scene-ftp-search") cache.purgeLegacySceneIndex();
+      if (!legacySceneIndexRemoved && (path === "/health" || path === "/ether/health" || resolving ||
+        path === "/ether/v1/setup/test-scene-ftp-search")) legacySceneIndexRemoved = cache.purgeLegacySceneIndex();
       // Health, configure, and test routes (EPP/1)
       if (path === "/health" || path === "/ether/health") {
         // Playback has under two seconds for Qobuz, too little to download the
@@ -247,9 +254,20 @@ export function createHandler(env?: HostEnv, subsonicHost?: () => import("./subs
       }
 
       // 6. Track playback resolution (album-unit cached)
-      if (path === "/ether/v1/kinds/music/resolve") {
+      if (resolving) {
         const resolveReq = body as KindResolveRequest;
-        return { status: 200, body: resolver.resolve(resolveReq, deadlineBudgetMs(req.headers, host.now())) };
+        const resolveAt = host.now();
+        if (!tracing) return { status: 200, body: resolver.resolve(resolveReq, deadlineBudgetMs(req.headers, resolveAt)) };
+        try {
+          return { status: 200, body: resolver.resolve(resolveReq, deadlineBudgetMs(req.headers, resolveAt)) };
+        } finally {
+          const finishedAt = host.now();
+          const { readMs, reads, writeMs, writes } = cache.timing;
+          const handler = `Music resolve handler ${finishedAt - startedAt} ms, settings ${settingsReadyAt - startedAt} ms, ` +
+            `setup ${handlerReadyAt - settingsReadyAt} ms, migration ${resolveAt - handlerReadyAt} ms, ` +
+            `resolver ${finishedAt - resolveAt} ms, KV reads ${readMs} ms in ${reads} calls, KV writes ${writeMs} ms in ${writes} calls.`;
+          host.log("info", [...resolver.resolveTrace, handler].join(" "));
+        }
       }
 
       if (path === "/ether/v1/setup/test-scene-ftp-search") {
