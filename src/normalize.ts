@@ -117,13 +117,15 @@ export function tokensOf(input: string): string[] {
  * Dice / Jaccard hybrid token similarity in [0, 1], with exact-containment boost.
  */
 export function textSimilarity(a: string, b: string): number {
-  const na = normalizeText(a);
-  const nb = normalizeText(b);
+  return normalizedTextSimilarity(normalizeText(a), normalizeText(b));
+}
+
+export function normalizedTextSimilarity(na: string, nb: string): number {
   if (!na || !nb) return 0;
   if (na === nb) return 1;
 
-  const ta = tokensOf(na);
-  const tb = tokensOf(nb);
+  const ta = na.split(" ");
+  const tb = nb.split(" ");
   if (ta.length === 0 || tb.length === 0) return 0;
 
   const setA = new Set(ta);

@@ -98,7 +98,9 @@ export function defaultHostEnv(): HostEnv {
     },
     http: {
       fetch: (req) => g.http.fetch(req),
+      fetchMany: typeof g.http.fetchMany === "function" ? (reqs, options) => g.http.fetchMany(reqs, options) : undefined,
     },
+    kinds: typeof g.kinds?.items === "function" ? { items: (kind, cursor, limit) => g.kinds.items(kind, cursor, limit) } : undefined,
     secret: g.secret?.set ? {
       get: (key) => {
         try {

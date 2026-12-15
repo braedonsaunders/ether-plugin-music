@@ -31,6 +31,7 @@ import type { MBRecordingRelease } from "./musicbrainz.ts";
 import { getCuratedConcertById, type CuratedConcert } from "./concerts.ts";
 import {
   audioFormatOfPath,
+  normalizedTextSimilarity,
   coreReleaseTitle,
   stripJunkTitleTail,
   indexerQueryText,
@@ -742,7 +743,7 @@ export function matchAlbumReleaseFiles(
   // allowPartial: a folder that holds only some of the album's tracks still serves those tracks,
   // provided its own files are the album's. For a last-resort source, where what one person
   // shares is all there is.
-  opts?: { allowPartial?: boolean }
+  opts?: { allowPartial?: boolean; allowIncomplete?: boolean }
 ): AlbumFileMatchResult {
   const expanded = expandReleaseFiles(files);
   const emptyFail = (reason: string): AlbumFileMatchResult => ({
@@ -788,7 +789,7 @@ export function matchAlbumReleaseFiles(
   const isExpandedCanonical =
     stripEditionSuffix(album.title).toLowerCase() !== album.title.trim().toLowerCase() ||
     /\b(?:deluxe|anniversary|expanded|complete|special|super|bonus|encore|remaster|legacy|ultimate|edition)\b/i.test(album.title);
-  const minRequiredFiles = opts?.allowPartial ? 1 : isExpandedCanonical ? Math.min(canonicalCount, 5) : canonicalCount;
+  const minRequiredFiles = (opts?.allowPartial || opts?.allowIncomplete) ? 1 : isExpandedCanonical ? Math.min(canonicalCount, 5) : canonicalCount;
   if (audioFiles.length < minRequiredFiles) {
     return emptyFail(`incomplete release: ${audioFiles.length} audio files < ${minRequiredFiles} tracks`);
   }
@@ -849,9 +850,7 @@ export function matchAlbumReleaseFiles(
       parsed,
       exactFileTitle: opts?.allowPartial ? exactTitle(parsed.titleWithArtist) : "",
       guessNorm: normalizeText(parsed.titleGuess),
-      cleanGuess,
       cleanGuessNorm: normalizeText(cleanGuess),
-      cleanBase,
       cleanBaseNorm: normalizeText(cleanBase),
     };
   });
@@ -905,19 +904,41 @@ export function matchAlbumReleaseFiles(
       exactTrackTitle: opts?.allowPartial ? exactTitle(tr.title) : "",
       trackArtist: opts?.allowPartial ? exactTitle(tr.artistName) : "",
       titleNorm: normalizeText(tr.title),
-      cleanTitle,
       cleanTitleNorm: normalizeText(cleanTitle),
     };
   });
+
+  const exactGuess = (track: typeof preparedTracks[number], file: typeof parsedFiles[number]) =>
+    (track.titleNorm && (track.titleNorm === file.guessNorm || track.titleNorm === file.cleanGuessNorm)) ||
+    (track.cleanTitleNorm && (track.cleanTitleNorm === file.cleanGuessNorm || track.cleanTitleNorm === file.guessNorm));
+
+  // When every file in a one-disc listing has a unique position and an
+  // exact title, each aligned pair wins. A cross-position pair can score
+  // at most .65, while an aligned exact pair scores at least .72.
+  let numberedIndexes: number[] | undefined;
+  if (!opts?.allowPartial && album.discCount <= 1 && !flattened.size &&
+      numberedFiles.size === parsedFiles.length &&
+      preparedTracks.every(({ tr }, ti) => tr.trackNumber === ti + 1)) {
+    const byNumber = new Map(parsedFiles.map(({ parsed }, i) => [parsed.track, i]));
+    const indexes = preparedTracks.map(({ tr }) => byNumber.get(tr.trackNumber) ?? -1);
+    if (indexes.filter((fi) => fi >= 0).length === parsedFiles.length &&
+        indexes.every((fi, ti) => fi < 0 ||
+          (!parsedFiles[fi].parsed.untitled && exactGuess(preparedTracks[ti], parsedFiles[fi])))) {
+      numberedIndexes = indexes;
+    }
+  }
 
   // Compute pairwise match scores between every canonical track and every audio file.
   type Pair = { trackIdx: number; fileIdx: number; score: number; titleSim: number; sizeDistance: number };
   const pairs: Pair[] = [];
 
   for (let ti = 0; ti < preparedTracks.length; ti++) {
-    const { tr, exactTrackTitle, trackArtist, titleNorm, cleanTitle, cleanTitleNorm } = preparedTracks[ti];
+    const { tr, exactTrackTitle, trackArtist, titleNorm, cleanTitleNorm } = preparedTracks[ti];
 
-    for (let fi = 0; fi < parsedFiles.length; fi++) {
+    const alignedIndex = numberedIndexes?.[ti];
+    if (alignedIndex === -1) continue;
+    const end = alignedIndex === undefined ? parsedFiles.length : alignedIndex + 1;
+    for (let fi = alignedIndex ?? 0; fi < end; fi++) {
       const pf = parsedFiles[fi];
       let score = 0;
 
@@ -932,15 +953,13 @@ export function matchAlbumReleaseFiles(
         );
         if (!exactMatch) continue;
         titleSim = 1.0;
-      } else if (
-        (titleNorm && (titleNorm === pf.guessNorm || titleNorm === pf.cleanGuessNorm)) ||
-        (cleanTitleNorm && (cleanTitleNorm === pf.cleanGuessNorm || cleanTitleNorm === pf.guessNorm))
-      ) {
+      } else if (exactGuess(preparedTracks[ti], pf)) {
         titleSim = 1.0;
       } else {
-        const simDirect = textSimilarity(tr.title, pf.parsed.titleGuess);
-        const simClean = textSimilarity(cleanTitle, pf.cleanGuess);
-        const simBase = pf.cleanBaseNorm === pf.cleanGuessNorm ? simClean : textSimilarity(cleanTitle, pf.cleanBase);
+        const simDirect = normalizedTextSimilarity(titleNorm, pf.guessNorm);
+        const simClean = titleNorm === cleanTitleNorm && pf.guessNorm === pf.cleanGuessNorm
+          ? simDirect : normalizedTextSimilarity(cleanTitleNorm, pf.cleanGuessNorm);
+        const simBase = pf.cleanBaseNorm === pf.cleanGuessNorm ? simClean : normalizedTextSimilarity(cleanTitleNorm, pf.cleanBaseNorm);
         titleSim = Math.max(simDirect, simClean, simBase * 0.9);
       }
       score += titleSim * 0.55;
@@ -1036,7 +1055,7 @@ export function matchAlbumReleaseFiles(
 
   const fullCoverage = usedTracks.size >= canonicalCount;
   const partialEditionAllowed =
-    (isExpandedCanonical || Boolean(opts?.allowPartial)) &&
+    (isExpandedCanonical || opts?.allowPartial || opts?.allowIncomplete) &&
     usedTracks.size >= minRequiredFiles &&
     usedTracks.size >= Math.ceil(audioFiles.length * 0.8);
 
@@ -1490,6 +1509,7 @@ interface SceneResolveTiming {
   cacheMs: number;
   catalogueMs: number;
   matchingMs: number;
+  rankingMs: number;
 }
 
 export class AlbumResolver {
@@ -1598,13 +1618,18 @@ export class AlbumResolver {
         const startedAt = this.env.now();
         if ((normal || duplicate) && item.level === "track" && this.webdav?.start(budgetMs)) {
           const startMs = this.env.now() - startedAt;
-          const timing: SceneResolveTiming = { cacheMs: 0, catalogueMs: 0, matchingMs: 0 };
+          const timing: SceneResolveTiming = { cacheMs: 0, catalogueMs: 0, matchingMs: 0, rankingMs: 0 };
           const sources = this.resolveWebDAV(item, this.webdav, normal, duplicate, timing);
+          const totalMs = this.env.now() - startedAt;
+          const otherMs = Math.max(0, totalMs - startMs - this.webdav.sessionMs - this.webdav.searchMs -
+            this.webdav.searchProcessingMs - this.webdav.folderListingMs - this.webdav.listingProcessingMs -
+            timing.cacheMs - timing.catalogueMs - timing.rankingMs - timing.matchingMs);
           this.resolveTrace.push(
-            `Scene-FTP resolve took ${this.env.now() - startedAt} ms, search ${this.webdav.searchMs} ms, ` +
+            `Scene-FTP resolve took ${totalMs} ms, search ${this.webdav.searchMs} ms, ` +
               `PROPFIND ${this.webdav.folderListingMs} ms in ${this.webdav.folderListingRequests} requests. ` +
               `Start ${startMs} ms (credentials ${this.webdav.credentialMs} ms), session ${this.webdav.sessionMs} ms, ` +
-              `cache ${timing.cacheMs} ms, catalogue ${timing.catalogueMs} ms, matching ${timing.matchingMs} ms.`,
+              `cache ${timing.cacheMs} ms, catalogue ${timing.catalogueMs} ms, matching ${timing.matchingMs} ms, ranking ${timing.rankingMs} ms, ` +
+              `search decode ${this.webdav.searchProcessingMs} ms, listing decode/cache ${this.webdav.listingProcessingMs} ms, other ${otherMs} ms.`,
           );
           if (this.webdav.chosenFolder) this.resolveTrace.push(this.webdav.chosenFolder);
           if (sources.length) return { sources, ttlSec: 60 };
@@ -1711,7 +1736,7 @@ export class AlbumResolver {
     const albumId = String(item.parentId || item.hints?.albumId || "");
     if (!albumId) return [];
     const pref = this.settings.qualityPreference;
-    const selection = `${pref}:${Number(normal)}:${Number(duplicate)}`;
+    const selection = `v2:${pref}:${Number(normal)}:${Number(duplicate)}`;
     const cacheAt = this.env.now();
     const cachedFolders = webdav.cachedAlbumFolders(albumId, selection);
     const verified = webdav.cachedTrackSources(cachedFolders, item.id);
@@ -1739,78 +1764,106 @@ export class AlbumResolver {
     const attempted = new Set<string>();
     const sameRelease = (folder: Folder) => folder.path.replace(/-FTP\/$/i, "/");
     const isDuplicate = (folder: Folder) => /-FTP$/i.test(folder.title);
-    const matchFolders = (
-      paths: Folder[], requireHead = false, firstMatch = false, fromAlbumCache = false,
-    ): PlayableSource[] => {
-      const ranked = paths
+    const matchFolders = (paths: Folder[]): PlayableSource[] => {
+      const rankAt = this.env.now();
+      const ranked = [...new Map(paths.map((folder) => [folder.path, folder])).values()]
         .filter((folder) => !attempted.has(folder.path) && (isDuplicate(folder) ? duplicate : normal))
         .map((folder) => ({
           folder,
-          ...preScoreAlbumCandidate({ title: folder.title.replace(/-FTP$/i, "") }, album, pref),
+          ...preScoreAlbumCandidate({ title: folder.title.replace(/-FTP$/i, "") }, album, "flac_preferred"),
         }))
         .filter((candidate) => candidate.accepted)
-        .sort((a, b) => b.score - a.score ||
+        .sort((a, b) => Number(webdav.isLosslessFolder(b.folder)) - Number(webdav.isLosslessFolder(a.folder)) ||
+          b.score - a.score ||
           sameRelease(a.folder).localeCompare(sameRelease(b.folder)) ||
           Number(isDuplicate(a.folder)) - Number(isDuplicate(b.folder)));
+      timing.rankingMs += this.env.now() - rankAt;
 
-      const matches: Array<{
-        folder: Folder;
-        source: PlayableSource;
-        score: number;
-        files: ReturnType<WebDAVSource["files"]>;
-        tracks: AlbumFileMatchResult["tracks"];
-      }> = [];
-      for (const { folder, score } of ranked.slice(0, 3)) {
-        attempted.add(folder.path);
+      const lossy: PlayableSource[] = [];
+      const lossyFolders: VerifiedSceneFolder[] = [];
+      const hasLosslessCandidates = ranked.some(({ folder }) => webdav.isLosslessFolder(folder));
+      for (let start = 0; start < ranked.length;) {
+        const first = ranked[start].folder;
+        const next = ranked[start + 1]?.folder;
+        if (lossy.length && !webdav.isLosslessFolder(first)) break;
+        if (pref === "lossless_only" && !webdav.isLosslessFolder(first)) break;
+        // Check two release folders at most, and defer MP3 until the lossless tier misses.
+        const batch = next && webdav.isLosslessFolder(first) === webdav.isLosslessFolder(next)
+          ? [first, next] : [first];
+        start += batch.length;
         const cachedAt = this.env.now();
-        const cachedFiles = webdav.cachedFiles(folder);
+        const cached = batch.map((folder) => webdav.cachedFiles(folder));
         timing.cacheMs += this.env.now() - cachedAt;
-        const files = cachedFiles ?? (fromAlbumCache ? [] : webdav.files(folder, requireHead));
-        if (!files.length) continue;
-        const matchAt = this.env.now();
-        const match = matchAlbumReleaseFiles(album, folder.title, files, pref);
-        timing.matchingMs += this.env.now() - matchAt;
-        const index = match.matched ? match.tracks[item.id]?.fileIndex : undefined;
-        if (index === undefined || !files[index]) continue;
-        matches.push({
-          folder,
-          source: webdav.source(files[index], track.durationSec, isDuplicate(folder)),
-          score: score + match.quality.points + match.averageConfidence,
-          files,
-          tracks: match.tracks,
-        });
-        if (firstMatch) break;
-      }
-
-      matches.sort((a, b) => b.score - a.score);
-      const best = matches[0];
-      if (!best) return [];
-      // Keep the alternate copy for an open-time failure. The regular copy
-      // comes first whenever both map this exact track in the same release.
-      const ordered = matches
-        .filter((match) => sameRelease(match.folder) === sameRelease(best.folder))
-        .sort((a, b) => Number(isDuplicate(a.folder)) - Number(isDuplicate(b.folder)));
-      const cacheEntries: VerifiedSceneFolder[] = ordered.map(({ folder, files, tracks }) => {
-        const verifiedTracks: VerifiedSceneFolder["tracks"] = {};
-        for (const canonical of album.tracks) {
-          const index = tracks[canonical.id]?.fileIndex;
-          if (index === undefined || !files[index]) continue;
-          verifiedTracks[canonical.id] = {
-            index, path: files[index].path, size: files[index].size, durationSec: canonical.durationSec,
-          };
+        const listed = webdav.listFiles(batch.filter((_, i) => cached[i] === undefined));
+        let listedIndex = 0;
+        const lossless: PlayableSource[] = [];
+        const verifiedFolders: VerifiedSceneFolder[] = [];
+        let chosen: Folder | undefined;
+        for (const [i, folder] of batch.entries()) {
+          attempted.add(folder.path);
+          const files = cached[i] ?? listed[listedIndex++];
+          const matchAt = this.env.now();
+          for (const flac of [true, false]) {
+            if (!flac && (pref === "lossless_only" || lossless.length)) break;
+            const audio = files.filter((file) => /\.flac$/i.test(file.path) === flac);
+            if (!audio.length) continue;
+            const match = matchAlbumReleaseFiles(album, folder.title, audio, pref, { allowIncomplete: true });
+            const mapped = match.tracks[item.id];
+            const index = match.matched && (!match.partial || (mapped?.confidence ?? 0) >= 0.7)
+              ? mapped?.fileIndex : undefined;
+            if (index === undefined && flac) this.resolveTrace.push(
+              `Scene-FTP FLAC folder ${folder.title}: ${match.matched ? "listing has no match for the requested track" : match.reason}.`,
+            );
+            if (index === undefined || !files[index]) continue;
+            const source = webdav.source(files[index], track.durationSec, isDuplicate(folder));
+            if (flac && chosen && sameRelease(chosen) !== sameRelease(folder)) break;
+            const verifiedTracks: VerifiedSceneFolder["tracks"] = {};
+            for (const canonical of album.tracks) {
+              const mapped = match.tracks[canonical.id];
+              const index = mapped?.fileIndex;
+              if (index === undefined || !files[index] || (match.partial && (mapped.confidence ?? 0) < 0.7)) continue;
+              verifiedTracks[canonical.id] = {
+                index, path: files[index].path, size: files[index].size, durationSec: canonical.durationSec,
+              };
+            }
+            const verified = { ...folder, tracks: verifiedTracks };
+            if (flac) {
+              chosen ??= folder;
+              lossless.push(source);
+              verifiedFolders.push(verified);
+            } else if (!lossy.length || sameRelease(lossyFolders[0]) === sameRelease(folder)) {
+              if (!lossy.length) webdav.chooseFolder(folder, "matched MP3 after checking lossless candidates");
+              if (!lossy.some((candidate) => candidate.id === source.id)) {
+                lossy.push(source);
+                lossyFolders.push(verified);
+              }
+            }
+            break;
+          }
+          if (!files.length && webdav.isLosslessFolder(folder)) {
+            this.resolveTrace.push(`Scene-FTP FLAC folder ${folder.title}: no usable listing.`);
+          }
+          timing.matchingMs += this.env.now() - matchAt;
         }
-        return { ...folder, tracks: verifiedTracks };
-      });
-      webdav.rememberAlbumFolders(albumId, selection, cacheEntries);
-      webdav.chooseFolder(ordered[0].folder, fromAlbumCache ? "cached listing" : "matched");
-      return ordered.map((match) => match.source);
+        if (chosen) {
+          const cacheAt = this.env.now();
+          webdav.rememberAlbumFolders(albumId, selection, verifiedFolders);
+          timing.cacheMs += this.env.now() - cacheAt;
+          webdav.chooseFolder(chosen, "matched FLAC");
+          return lossless;
+        }
+      }
+      if (lossy.length && !hasLosslessCandidates && !webdav.feedLookupBackoff) {
+        const cacheAt = this.env.now();
+        webdav.rememberAlbumFolders(albumId, selection, lossyFolders);
+        timing.cacheMs += this.env.now() - cacheAt;
+      }
+      return lossy;
     };
 
-    const cached = matchFolders(cachedFolders, false, false, true);
-    if (cached.length) return cached;
-    const fromFeed = matchFolders(webdav.folders(album), false, true);
+    const fromFeed = matchFolders([...cachedFolders, ...webdav.folders(album)]);
     if (fromFeed.length || !webdav.feedLookupBackoff) return fromFeed;
-    const legacy = matchFolders(webdav.legacyFolders(album), true);
+    const legacy = matchFolders(webdav.legacyFolders(album));
     if (legacy.length) return legacy;
     const searchBudget = webdav.searchBudgetMs();
     if (searchBudget < 300) return [];
@@ -1825,7 +1878,6 @@ export class AlbumResolver {
     );
     return matchFolders(
       webdav.foldersFromReleaseNames(candidates.flatMap((candidate) => candidate.title ? [candidate.title] : [])),
-      true,
     );
   }
 

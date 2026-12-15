@@ -264,6 +264,8 @@ export class WebDAVSource {
   searchRetryAt?: number;
   chosenFolder?: string;
   searchMs = 0;
+  searchProcessingMs = 0;
+  listingProcessingMs = 0;
   credentialMs = 0;
   sessionMs = 0;
   folderListingMs = 0;
@@ -354,6 +356,8 @@ export class WebDAVSource {
     this.searchRetryAt = undefined;
     this.chosenFolder = undefined;
     this.searchMs = 0;
+    this.searchProcessingMs = 0;
+    this.listingProcessingMs = 0;
     this.credentialMs = 0;
     this.sessionMs = 0;
     this.folderListingMs = 0;
@@ -480,7 +484,7 @@ export class WebDAVSource {
     return { authBackoff: state };
   }
 
-  private searchWithSession(terms: string, scopes: readonly string[], pageSize: number): SearchResult {
+  private searchWithSession(terms: string, scopes: readonly string[], pageSize: number, diagnostics = false): SearchResult {
     const secrets = this.env.secret;
     if (!secrets || !this.search) return { deferred: true };
     const search = this.search;
@@ -495,6 +499,21 @@ export class WebDAVSource {
       const startedAt = this.env.now();
       const response = this.request({ url, headers: { Cookie: cookie } }, false);
       this.searchMs += this.env.now() - startedAt;
+      const processingAt = this.env.now();
+      if (!diagnostics) {
+        try {
+          const data = response?.status === 200 ? JSON.parse(response.body) : undefined;
+          const rows = Array.isArray(data?.r) ? data.r.filter((row: unknown): row is SearchRow =>
+            Boolean(row && typeof row === "object" && "n" in row && typeof row.n === "string")) : undefined;
+          const resultCount = Array.isArray(data?.r) ? data.r.length : undefined;
+          this.env.log("info", `Scene-FTP search ${JSON.stringify(terms)}: ${httpStatus(response?.status)}, results ${resultCount ?? "unavailable"}.`);
+          return { response, rows, resultCount };
+        } catch {
+          return { response };
+        } finally {
+          this.searchProcessingMs += this.env.now() - processingAt;
+        }
+      }
       let rows: SearchRow[] | undefined;
       let resultCount: number | undefined;
       let bodyKeys: string[] | undefined;
@@ -607,7 +626,7 @@ export class WebDAVSource {
       return { ok: false, detail, message: detail };
     }
     const scopes = scope ? [scope] : FTP_MUSIC_SCOPES;
-    const result = this.searchWithSession(terms, scopes, SEARCH_LIMIT);
+    const result = this.searchWithSession(terms, scopes, SEARCH_LIMIT, true);
     const names = result.previewNames ?? [];
     const status = result.response?.status ?? result.authBackoff?.status;
     const signIn = this.lastSignIn();
@@ -827,29 +846,70 @@ export class WebDAVSource {
     this.chosenFolder = `Scene-FTP chose release folder ${folder.path} (${method}).`;
   }
 
-  files(folder: Folder, requireHead = false): AudioFile[] {
-    if (!this.share || !this.releaseFolderTitle(folder.path) || /[?#\s]/.test(folder.path)) return [];
+  isLosslessFolder(folder: Folder): boolean {
+    return /\/LOSSLESS\//i.test(folder.path) || /\bflac\b/i.test(folder.title.replace(/_/g, " "));
+  }
+
+  listFiles(folders: Folder[]): AudioFile[][] {
+    const share = this.share;
+    const results: AudioFile[][] = folders.map(() => []);
+    if (!folders.length || !share || this.cache.get(this.scope + ":pause")) return results;
+    const startedAt = this.env.now();
+    const remaining = this.deadline - startedAt;
+    if (remaining < 100) return results;
+    const listings = folders.flatMap((folder, index) => {
+      if (!this.releaseFolderTitle(folder.path) || /[?#\s]/.test(folder.path)) return [];
+      const request: HttpFetchRequest = {
+        method: "PROPFIND",
+        url: share.origin + folder.path,
+        headers: {
+          Authorization: this.authorization,
+          Depth: "1",
+          "Content-Type": "application/xml; charset=utf-8",
+        },
+        body: '<propfind xmlns="DAV:"><prop><resourcetype/><getcontentlength/></prop></propfind>',
+        timeoutMs: Math.min(900, remaining),
+      };
+      return [{ folder, index, request }];
+    });
+    if (!listings.length) return results;
+    const read = (folder: Folder, response: HttpFetchResponse | undefined) => {
+      const readAt = this.env.now();
+      const files = this.readListing(folder, response);
+      this.listingProcessingMs += this.env.now() - readAt;
+      return files;
+    };
+
+    // The caller gives us at most two folders. Older hosts can use the same
+    // selection path with sequential requests.
+    const fetchMany = this.env.http.fetchMany;
+    if (!fetchMany || listings.length === 1) {
+      for (const { folder, index, request } of listings) {
+        if (this.cache.get(this.scope + ":pause")) break;
+        results[index] = read(folder, this.request(request));
+      }
+      return results;
+    }
+    let responses: ReturnType<NonNullable<HostEnv["http"]["fetchMany"]>>;
+    this.folderListingRequests += listings.length;
+    const fetchAt = this.env.now();
+    try {
+      responses = fetchMany(listings.map(({ request }) => request), { concurrency: 2 });
+    } catch {
+      return results;
+    } finally {
+      this.folderListingMs += this.env.now() - fetchAt;
+    }
+    for (const [i, { folder, index }] of listings.entries()) {
+      const response = responses[i];
+      results[index] = read(folder, response && "status" in response ? response : undefined);
+    }
+    return results;
+  }
+
+  private readListing(folder: Folder, response: HttpFetchResponse | undefined): AudioFile[] {
     const canonicalFolder = safePath(folder.path)!;
     const key = this.folderListingKey(folder.path);
-    const cached = this.cache.get<{ files: AudioFile[]; missingUntil?: number }>(key);
-    if (cached) {
-      if (cached.missingUntil) this.noteMissingFolder(cached.missingUntil);
-      return cached.files;
-    }
-    if (requireHead) {
-      const head = this.request({ method: "HEAD", url: this.share.origin + folder.path });
-      if (head?.status === 404) this.cacheMissingFolder(key);
-      if (!head || head.status < 200 || head.status >= 300) return [];
-    }
-    const response = this.request({
-      method: "PROPFIND",
-      url: this.share.origin + folder.path,
-      headers: {
-        Depth: "1",
-        "Content-Type": "application/xml; charset=utf-8",
-      },
-      body: '<propfind xmlns="DAV:"><prop><resourcetype/><getcontentlength/></prop></propfind>',
-    });
     if (!response) return [];
     if (response.status === 404) {
       this.cacheMissingFolder(key);
@@ -868,9 +928,9 @@ export class WebDAVSource {
       if (!href || /[\s#]/.test(href)) continue;
       const absolute = /^https:\/\//i.test(href);
       if (!absolute && /^(?:[a-z][a-z\d+.-]*:|\/\/)/i.test(href)) continue;
-      const url = absolute ? href : this.share.origin + (href.startsWith("/") ? href : folder.path + href);
+      const url = absolute ? href : this.share!.origin + (href.startsWith("/") ? href : folder.path + href);
       const parsed = address(url);
-      if (parsed?.origin !== this.share.origin || !parsed.path.startsWith(canonicalFolder)) continue;
+      if (parsed?.origin !== this.share!.origin || !parsed.path.startsWith(canonicalFolder)) continue;
       const relative = parsed.path.slice(canonicalFolder.length);
       if (relative.includes("/") || !/\.(flac|mp3)$/i.test(relative) || seen.has(relative)) continue;
       const propstats = elements(entry, "propstat");

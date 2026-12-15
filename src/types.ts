@@ -68,6 +68,7 @@ export interface KindPage {
 }
 
 export interface KindChangePage {
+  checkpoint?: boolean;
   upserts?: KindItem[];
   deletes?: string[];
   nextCursor?: string;
@@ -263,7 +264,10 @@ export interface HostEnv {
   };
   http: {
     fetch: (req: HttpFetchRequest) => HttpFetchResponse;
+    fetchMany?: (reqs: HttpFetchRequest[], options: { concurrency: number }) =>
+      Array<HttpFetchResponse | { error: unknown }>;
   };
+  kinds?: { items: (kind: string, cursor: string, limit: number) => KindPage };
   secret?: {
     get: (key: string) => string;
     set: (key: string, value: string, ttlSec: number) => void;

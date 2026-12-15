@@ -274,7 +274,36 @@ test("changes returns baseline cursor cleanly and never deletes live-searched/pl
   const body = probe.body as { upserts: KindItem[]; deletes: string[]; nextCursor: string; complete: boolean };
   assert.equal(body.complete, true);
   assert.deepEqual(body.deletes, []);
-  assert.ok(body.nextCursor.startsWith("v6-"));
+  assert.ok(body.nextCursor.startsWith("v7-"));
+});
+
+test("changes strips the stale New Release facet from stored items and resumes by cursor", () => {
+  const { env } = makeMockCatalogHost();
+  const album: KindItem = {
+    id: "al-302127", level: "album", parentId: "ar-27", title: "Discovery",
+    fields: { curation: ["New Release", "Charting"], popularity: 5 },
+    hints: { deezerAlbumId: 302127 }, etag: "old",
+  };
+  env.kinds = { items: (kind, cursor) => {
+    assert.equal(kind, "music");
+    return cursor === "" ? { items: [album], nextCursor: album.id }
+      : { items: [{ ...album, id: "al-302128", fields: { curation: ["New Release"] } }] };
+  } };
+  env.http.fetch = () => { throw new Error("the cleanup should not fetch catalogue data"); };
+  const handle = createHandler(env);
+  const changes = (since: string) => handle({
+    method: "POST", path: "/ether/v1/kinds/music/changes", body: { since },
+  }).body as { upserts: KindItem[]; deletes?: string[]; nextCursor: string; complete: boolean; checkpoint: boolean };
+
+  const first = changes("v6-recent-100");
+  assert.equal(first.complete, false);
+  assert.equal(first.checkpoint, true);
+  assert.equal(first.deletes, undefined);
+  assert.deepEqual(first.upserts, [{ ...album, fields: { curation: ["Charting"], popularity: 5 }, etag: undefined }]);
+  const last = changes(first.nextCursor);
+  assert.equal(last.complete, true);
+  assert.match(last.nextCursor, /^v7-recent-/);
+  assert.deepEqual(last.upserts[0].fields?.curation, []);
 });
 
 test("live search returns parent artist + hydrated album + playable tracks", () => {
@@ -503,7 +532,7 @@ test("video concerts: browse, changes v4 migration, search, getItem, and shelf c
   assert.equal(migRes.status, 200);
   const migBody = migRes.body as { upserts: KindItem[]; deletes: string[]; nextCursor: string; complete: boolean };
   assert.equal(migBody.deletes.length, 0);
-  assert.ok(migBody.nextCursor.startsWith("v6-"));
+  assert.ok(migBody.nextCursor.startsWith("v7-"));
   const migratedConcerts = migBody.upserts.filter((i) => i.level === "concert");
   assert.equal(migratedConcerts.length, 82, `expected all 82 curated concerts in v5 migration, got ${migratedConcerts.length}`);
   const artistPhotoUrls = new Set(

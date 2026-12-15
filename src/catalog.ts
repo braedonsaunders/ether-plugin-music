@@ -344,7 +344,7 @@ export class MusicCatalog {
     // 6-hour change bucket matching sync.refresh: "6h"
     // v6: container expand on open (artist/album) + drop upstream nb_album childCount on artists.
     const sixHours = Math.floor(this.env.now() / (6 * HOUR_MS));
-    return `v6-recent-${sixHours}`;
+    return `v7-recent-${sixHours}`;
   }
 
   private isRecentRelease(date: string | undefined): boolean {
@@ -364,7 +364,7 @@ export class MusicCatalog {
    * editorial picks, iconic classics, and curated video concert artists.
    */
   getCuratedSeed(forceRefresh = false): CuratedSeedPlan {
-    const key = `curated:v3:seed:${this.settings.curatedSize}`;
+    const key = `curated:v4:seed:${this.settings.curatedSize}`;
     if (!forceRefresh) {
       const cached = this.cache.get<CuratedSeedPlan>(key);
       if (cached && cached.artists.length > 0) return cached;
@@ -453,7 +453,7 @@ export class MusicCatalog {
       if (!tr.artist?.id || !tr.artist?.name) continue;
       const bonus = Math.max(0.15, 0.75 - i * 0.03);
       upsertArtist(tr.artist.id, tr.artist.name, {
-        addCuration: ["Charting", "Trending", "New Release"],
+        addCuration: ["Charting", "Trending"],
         addChartAlbumId: tr.album?.id,
         addNewReleaseAlbumId: tr.album?.id,
         chartBonus: bonus,
@@ -483,7 +483,7 @@ export class MusicCatalog {
       upsertArtist(al.artist.id, al.artist.name, {
         pictureXL: al.artist.picture_xl || "",
         pictureBig: al.artist.picture_big || "",
-        addCuration: ["New Release", "Charting"],
+        addCuration: ["Charting"],
         addChartAlbumId: al.id,
         addNewReleaseAlbumId: al.id,
         chartBonus: 0.4,
@@ -1367,11 +1367,33 @@ export class MusicCatalog {
    * expanded, saved, and played items are NEVER wiped out by a full rewalk diff.
    */
   changes(since: string): KindChangePage {
+    const cleanupPrefix = "v7-curation:";
+    if (since && (!since.startsWith("v7-") || since.startsWith(cleanupPrefix)) && this.env.kinds) {
+      const cursor = since.startsWith(cleanupPrefix) ? since.slice(cleanupPrefix.length) : "";
+      const page = this.env.kinds.items("music", cursor, 500);
+      const upserts = page.items.flatMap((item) => {
+        const curation = item.fields?.curation;
+        if (!Array.isArray(curation) || !curation.includes("New Release")) return [];
+        return [{
+          ...item,
+          fields: { ...item.fields, curation: curation.filter((tag) => tag !== "New Release") },
+          etag: undefined,
+        }];
+      });
+      // Ether commits checkpoint pages before advancing the cursor. Replaying a
+      // page after an interruption is safe even if its items were already fixed.
+      return {
+        upserts,
+        checkpoint: true,
+        nextCursor: page.nextCursor ? cleanupPrefix + page.nextCursor : this.currentBucket(),
+        complete: !page.nextCursor,
+      };
+    }
     this.cache.sweepLegacyBloat(120);
     const bucket = this.currentBucket();
     // Initial probe after /browse walk: record baseline cursor without duplicating work.
     if (!since) {
-      return { upserts: [], deletes: [], nextCursor: bucket, complete: true };
+      return { upserts: [], deletes: [], nextCursor: this.env.kinds ? cleanupPrefix : bucket, complete: true };
     }
     if (since === bucket) {
       const sameStart = this.env.now();
@@ -1390,7 +1412,7 @@ export class MusicCatalog {
     }
 
     // Refresh curated artists, video concerts & top albums cleanly (broader refresh on v6 migration).
-    const isMigration = !since.startsWith("v6-");
+    const isMigration = !/^v[67]-/.test(since);
     const seed = this.getCuratedSeed(true);
     const upserts: KindItem[] = [];
     const seenIds = new Set<string>();

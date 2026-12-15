@@ -263,6 +263,42 @@ test("Scene-FTP skips stale search paths and plays only exact hrefs from the rel
   assert.match(missing.reason ?? "", /could not find the release folder/);
 });
 
+test("Scene-FTP prefers an incomplete FLAC release for tracks it has and logs an MP3 fallback", () => {
+  const settings = { webdavUsername: "fixture", playbackSources: ["webdav"] };
+  const { env } = makeFakeHost({ settings });
+  const album = sampleDiscoveryAlbum();
+  const logs: string[] = [];
+  const listed: string[] = [];
+  env.log = (...args) => { logs.push(args.map(String).join(" ")); };
+  env.http.fetch = ({ url, method }) => {
+    if (url.includes("/api/search?")) return { status: 200, body: JSON.stringify({ r: [
+      { t: "d", n: "/ftp/MP3/2026-05/Daft_Punk-Discovery-MP3-2001-ENViED-FTP" },
+      { t: "d", n: "/ftp/FLAC/2026-05/Daft_Punk-Discovery-24BIT-FLAC-2001-TiMES" },
+    ] }) };
+    assert.equal(method, "PROPFIND");
+    const path = new URL(url).pathname;
+    listed.push(path);
+    const flac = path.includes("/LOSSLESS/");
+    if (flac && path.endsWith("-FTP/")) return { status: 404, body: "" };
+    const files = (flac ? album.tracks.slice(0, -1) : album.tracks).map((track) => {
+      const href = path + track.trackNumber + "_" + encodeURIComponent(track.title) + (flac ? ".flac" : ".mp3");
+      return `<response><href>${href}</href><getcontentlength>${flac ? 30000000 : 5000000}</getcontentlength></response>`;
+    });
+    return { status: 207, body: `<multistatus>${files.join("")}</multistatus>` };
+  };
+  withFakeSceneLogin(env);
+  new KVCache(env).set(`album_v2:${album.id}`, album, 3_600_000);
+  const handle = createHandler(env);
+  const resolve = (index: number) => (handle({
+    method: "POST", path: "/ether/v1/kinds/music/resolve", body: { item: trackItemFor(album, index) },
+  }).body as { sources: Array<{ url: string }> }).sources[0]?.url;
+  assert.match(resolve(0) ?? "", /-TiMES\/.*\.flac$/);
+  assert.ok(listed.every((path) => path.includes("/LOSSLESS/")));
+  assert.match(resolve(3) ?? "", /-ENViED-FTP\/.*\.mp3$/);
+  assert.ok(logs.some((line) => line.includes("-TiMES: listing has no match for the requested track")));
+  assert.match(resolve(1) ?? "", /-TiMES\/.*\.flac$/);
+});
+
 test("Scene-FTP discovers old cached DAV folders during a search outage", () => {
   const settings = { webdavUsername: "fixture", playbackSources: ["webdav"] };
   const { env } = makeFakeHost({ settings });
@@ -293,7 +329,7 @@ test("Scene-FTP discovers old cached DAV folders during a search outage", () => 
     method: "POST", path: "/ether/v1/kinds/music/resolve", body: { item: trackItemFor(album, 0) },
   }).body as { sources: Array<{ url: string }> };
   assert.equal(result.sources[0]?.url, origin + folder + "1_One%20More%20Time.mp3");
-  assert.deepEqual(calls.slice(1), [origin + folder, origin + folder]);
+  assert.deepEqual(calls.slice(1), [origin + folder]);
 });
 
 test("Scene-FTP reuses confirmed sessions and backs off failed sign-ins", () => {
@@ -371,7 +407,7 @@ test("Scene-FTP reuses confirmed sessions and backs off failed sign-ins", () => 
   assert.equal(confirmations, 3);
 });
 
-test("Scene-FTP only lists a guessed release folder after a successful exact HEAD", () => {
+test("Scene-FTP batches two exact release listings with no HEAD", () => {
   const settings = { webdavUsername: "fixture" };
   const { env } = makeFakeHost();
   env.secret = { get: () => String(1), set: () => {} };
@@ -380,17 +416,24 @@ test("Scene-FTP only lists a guessed release folder after a successful exact HEA
     const path = new URL(req.url).pathname;
     calls.push(req.method ?? "GET");
     assert.match(path, /-2001-GRP(?:-FTP)?\/$/);
-    if (req.method === "HEAD") return { status: path.endsWith("-FTP/") ? 200 : 404, body: "" };
+    assert.equal(req.headers?.Depth, "1");
+    if (!path.endsWith("-FTP/")) return { status: 404, body: "" };
     return { status: 207, body:
       `<multistatus><response><href>${path}01.mp3</href><getcontentlength>800000</getcontentlength></response></multistatus>` };
   };
   const source = new WebDAVSource(env, new KVCache(env), settings);
   assert.ok(source.start());
   const [normal, duplicate] = source.foldersFromReleaseNames(["Artist-Album-MP3-2001-GRP"]);
-  assert.deepEqual(source.files(normal, true), []);
-  assert.deepEqual(source.files(normal, true), []);
-  assert.equal(source.files(duplicate, true).length, 1);
-  assert.deepEqual(calls, ["HEAD", "HEAD", "PROPFIND"]);
+  env.http.fetchMany = (requests, options) => {
+    assert.equal(options.concurrency, 2);
+    assert.equal(requests.length, 2);
+    return requests.map(env.http.fetch);
+  };
+  const [missing, found] = source.listFiles([normal, duplicate]);
+  assert.deepEqual(missing, []);
+  assert.equal(found.length, 1);
+  assert.deepEqual(source.cachedFiles(normal), []);
+  assert.deepEqual(calls, ["PROPFIND", "PROPFIND"]);
 });
 
 test("Scene-FTP search diagnoses an empty result, expires it in two minutes, and tests a saved query", () => {
@@ -815,14 +858,14 @@ test("matchAlbumReleaseFiles allows standard edition FLAC for expanded Anniversa
     path: `Amy Winehouse - Back To Black/${String(i + 1).padStart(2, "0")} - ${t.title}.flac`,
     size: 25_000_000,
   }));
-  const res = matchAlbumReleaseFiles(expanded, "Amy Winehouse - Back To Black (2006) [FLAC]", standardFiles);
+  const res = matchAlbumReleaseFiles(expanded, "Amy Winehouse - Back To Black (2006) [FLAC]", standardFiles, "flac_preferred");
   assert.equal(res.matched, true);
   assert.equal(res.partial, true);
   assert.equal(res.tracks["tr-1"].fileIndex, 0);
   assert.equal(res.tracks["tr-5"].fileIndex, 4);
 
   // Tiny 3-track sample is STILL rejected even on an Anniversary edition.
-  const tiny = matchAlbumReleaseFiles(expanded, "Amy Winehouse - Back To Black [FLAC]", standardFiles.slice(0, 3));
+  const tiny = matchAlbumReleaseFiles(expanded, "Amy Winehouse - Back To Black [FLAC]", standardFiles.slice(0, 3), "flac_preferred");
   assert.equal(tiny.matched, false);
 });
 
@@ -1248,12 +1291,12 @@ test("AlbumResolver resolves video concerts via concertNewznabCategories, drops 
 
   let searchCalls = 0;
   let lastCategory = "";
-  let firstSearchQuery: SourceQuery | null = null;
+  const searchQueries: SourceQuery[] = [];
   const { env } = makeFakeHost({
     onResolve: (q) => {
       if (q.kind === "indexer_search") {
         searchCalls++;
-        if (!firstSearchQuery) firstSearchQuery = q;
+        searchQueries.push(q);
         lastCategory = q.category || "";
         return { candidates: [audioDecoy, deadUsenet, cachedDebrid] };
       }
@@ -1310,9 +1353,9 @@ test("AlbumResolver resolves video concerts via concertNewznabCategories, drops 
   const first = resolver.resolve({ item: concertItem });
   assert.equal(first.pending, undefined);
   assert.equal(lastCategory, "2000,2040,2045,3020,5000");
-  assert.equal(firstSearchQuery?.firstResults, true);
-  assert.equal(firstSearchQuery?.settleMs, 300);
-  assert.equal(firstSearchQuery?.timeoutMs, 2500);
+  assert.equal(searchQueries[0]?.firstResults, true);
+  assert.equal(searchQueries[0]?.settleMs, 300);
+  assert.equal(searchQueries[0]?.timeoutMs, 2500);
   assert.equal(first.sources.length, 1);
   assert.equal(first.sources[0].mime, "video/x-matroska");
   assert.equal(first.sources[0].release?.fileIndex, 1);
@@ -1413,7 +1456,7 @@ test("isHostFaultOrAbort propagates fatal lifecycle faults and allows non-fatal 
     item: {
       id: "co-talking-heads-stop-making-sense-1984",
       level: "concert",
-      parent: "ar-230",
+      parentId: "ar-230",
       title: "Stop Making Sense",
       year: 1984,
       fields: { artist: "Talking Heads", venue: "Pantages Theatre, Hollywood", imdbId: "tt0088178" },
@@ -1873,8 +1916,10 @@ test("Issue #753: multi-volume RAR with partial volume-1 members falls back to s
 
 test("0.2.5: Real-Debrid/AllDebrid unconfirmed torrent (debrid_check cached=false) still probes release_files and verifies album tracks", () => {
   const album: CanonicalAlbum = {
+    ...sampleDiscoveryAlbum(),
     id: "al-900101",
     deezerAlbumId: 900101,
+    trackCount: 2,
     deezerArtistId: 27,
     artistName: "Daft Punk",
     title: "Discovery",
@@ -1952,8 +1997,10 @@ test("0.2.5: Real-Debrid/AllDebrid unconfirmed torrent (debrid_check cached=fals
 
 test("0.2.5: cached Debrid torrent with empty file listing falls back to structured release.track; confirmed uncached is dropped", () => {
   const album: CanonicalAlbum = {
+    ...sampleDiscoveryAlbum(),
     id: "al-900102",
     deezerAlbumId: 900102,
+    trackCount: 2,
     deezerArtistId: 27,
     artistName: "Daft Punk",
     title: "Discovery",
@@ -2087,8 +2134,10 @@ test("0.2.5: Real-Debrid/AllDebrid unconfirmed concert torrent probes release_fi
 
 test("0.2.5: single-volume archive with inspected non-audio members is rejected without archive fallback", () => {
   const album: CanonicalAlbum = {
+    ...sampleDiscoveryAlbum(),
     id: "al-900103",
     deezerAlbumId: 900103,
+    trackCount: 1,
     deezerArtistId: 27,
     artistName: "Daft Punk",
     title: "Discovery",
