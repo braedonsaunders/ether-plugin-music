@@ -429,6 +429,15 @@ export class DeezerClient {
     return res && res.id ? (res as DeezerTrack) : null;
   }
 
+  /** One track by its Deezer id (keyless), with its album and artist ids. */
+  getTrack(trackId: number, timeoutMs = 2500): DeezerTrack | null {
+    if (!Number.isInteger(trackId) || trackId <= 0) return null;
+    const res = this.getJson<any>(`/track/${trackId}`, `dz:track:${trackId}`, 7 * 24 * HOUR_MS, timeoutMs, {
+      compact: (r) => (r && r.id ? slimTrack(r as DeezerTrack, true) : { miss: true }),
+    });
+    return res && res.id ? (res as DeezerTrack) : null;
+  }
+
   /** One page of a public playlist's tracks (keyless), for imports. */
   getPlaylistTracksPage(playlistId: number, index: number, limit = 100, timeoutMs = 4000): { tracks: DeezerTrack[]; total: number } {
     const res = this.getJson<any>(`/playlist/${playlistId}/tracks?index=${index}&limit=${limit}`, `dz:playlist:${playlistId}:tracks:${index}:${limit}`, HOUR_MS, timeoutMs, { persist: false });

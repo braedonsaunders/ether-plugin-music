@@ -91,6 +91,52 @@ export function trackExternalId(deezerId: number): string {
   return `tr-${deezerId}`;
 }
 
+/** What a search query names exactly: a Deezer page link or one of this plugin's item ids. */
+export interface MusicReference {
+  level: "artist" | "album" | "track" | "playlist" | "concert";
+  /** The plugin's external id for it (ar-, al-, tr-, pl-, co-). */
+  id: string;
+  /** True for a page link, which is never worth a free-text search as typed. */
+  isLink: boolean;
+}
+
+const DEEZER_LINK =
+  /^(?:https?:\/\/)?(?:www\.|api\.)?deezer\.com\/(?:[a-z]{2}(?:-[a-z]{2})?\/)?(artist|album|track|playlist)\/(\d{1,15})(?:[/?#]\S*)?$/i;
+const OWN_ID = /^(ar|al|tr|pl)-(\d{1,15})$/;
+const OWN_CONCERT_ID = /^co-[a-z0-9][a-z0-9-]{2,120}$/;
+const LEVEL_PREFIX: Record<string, MusicReference["level"]> = {
+  ar: "artist",
+  al: "album",
+  tr: "track",
+  pl: "playlist",
+};
+const PREFIX_OF_LEVEL: Record<string, string> = { artist: "ar", album: "al", track: "tr", playlist: "pl" };
+
+/**
+ * Recognises a Deezer artist, album, track or playlist link (with or without a locale such
+ * as /en/ or /fr-fr/, or the api.deezer.com form) and the plugin's own ar-/al-/tr-/pl-/co- ids.
+ * deezer.page.link short links are not resolved: that needs a network permission Music lacks.
+ */
+export function parseMusicReference(query: string): MusicReference | null {
+  const q = String(query || "").trim().replace(/^<|>$/g, "");
+  if (!q || q.length > 300) return null;
+  const link = DEEZER_LINK.exec(q);
+  if (link) {
+    const level = link[1].toLowerCase() as MusicReference["level"];
+    const n = Number(link[2]);
+    if (!Number.isSafeInteger(n) || n <= 0) return null;
+    return { level, id: `${PREFIX_OF_LEVEL[level]}-${n}`, isLink: true };
+  }
+  const own = OWN_ID.exec(q);
+  if (own) {
+    const n = Number(own[2]);
+    if (!Number.isSafeInteger(n) || n <= 0) return null;
+    return { level: LEVEL_PREFIX[own[1]], id: `${own[1]}-${n}`, isLink: false };
+  }
+  if (OWN_CONCERT_ID.test(q)) return { level: "concert", id: q, isLink: false };
+  return null;
+}
+
 export function parseNumericId(extId: string, prefix: string): number {
   if (!extId.startsWith(prefix)) return 0;
   const n = Number(extId.slice(prefix.length));
@@ -331,6 +377,7 @@ export class MusicCatalog {
   private dz: DeezerClient;
   private mb: MusicBrainzClient;
   private settings: PluginSettings;
+  private seedPeekOnly = false;
 
   constructor(env: HostEnv, cache: KVCache, dz: DeezerClient, mb: MusicBrainzClient, settings: PluginSettings) {
     this.env = env;
@@ -363,8 +410,12 @@ export class MusicCatalog {
    * Build (or read cached) curated seed plan across global charts, genre charts,
    * editorial picks, iconic classics, and curated video concert artists.
    */
+  private seedKey(): string {
+    return `curated:v4:seed:${this.settings.curatedSize}`;
+  }
+
   getCuratedSeed(forceRefresh = false): CuratedSeedPlan {
-    const key = `curated:v4:seed:${this.settings.curatedSize}`;
+    const key = this.seedKey();
     if (!forceRefresh) {
       const cached = this.cache.get<CuratedSeedPlan>(key);
       if (cached && cached.artists.length > 0) return cached;
@@ -1511,6 +1562,15 @@ export class MusicCatalog {
     const q = String(query || "").trim();
     if (!q) return { items: [] };
 
+    // A Deezer link or an item id names one item: answer with exactly it (and the parents
+    // and tracks it needs, parents first) so Ether stores and keeps it.
+    const ref = parseMusicReference(q);
+    if (ref) {
+      const exact = this.exactItems(ref);
+      if (exact.length > 0) return { items: exact };
+      if (ref.isLink) return { items: [] };
+    }
+
     const startMs = this.env.now();
     const elapsed = () => this.env.now() - startMs;
     const deadlineMs = startMs + SEARCH_TOTAL_MS;
@@ -2226,7 +2286,11 @@ export class MusicCatalog {
 
   /** A minimal artist item, or the curated one when the artist is curated. */
   private artistItemFor(deezerId: number, name: string): KindItem {
-    const curated = this.getCuratedSeed(false).artists.find((a) => a.deezerId === deezerId);
+    // A viewer's exact search must not build the whole curated seed on a cold cache.
+    const seed = this.seedPeekOnly
+      ? this.cache.get<CuratedSeedPlan>(this.seedKey())
+      : this.getCuratedSeed(false);
+    const curated = seed?.artists.find((a) => a.deezerId === deezerId);
     if (curated) return this.buildArtistItem(curated);
     const cached = this.dz.getCachedArtist(deezerId);
     return this.buildArtistItem({
@@ -2318,8 +2382,8 @@ export class MusicCatalog {
 
   /** One chart playlist as stored items: its tracks (with their albums and artists) first,
    * then the playlist itself listing them as members. */
-  private playlistItems(id: number): KindItem[] {
-    const playlist = this.dz.getPlaylist(id, 4000);
+  private playlistItems(id: number, timeoutMs = 4000): KindItem[] {
+    const playlist = this.dz.getPlaylist(id, timeoutMs);
     if (!playlist || playlist.tracks.length === 0) return [];
     const out: KindItem[] = [];
     const members: string[] = [];
@@ -2527,13 +2591,72 @@ export class MusicCatalog {
   }
 
   /**
-   * GET /ether/v1/kinds/music/items/:id
-   * Directly fetches any artist, album, or track item by external ID.
+   * The items a search for one exact reference returns, parents before children: an artist;
+   * an album with its artist and tracks; a track with its artist and album (the track right
+   * after its album, then the album's other tracks); a playlist with its tracks, their albums
+   * and artists, and the playlist last. Empty when Deezer does not know the id.
    */
-  getItem(externalId: string): KindItem | null {
+  exactItems(ref: MusicReference): KindItem[] {
+    this.seedPeekOnly = true;
+    try {
+      if (ref.level === "artist" || ref.level === "concert") {
+        const item = this.getItem(ref.id, 1500);
+        return item ? [item] : [];
+      }
+      if (ref.level === "album") {
+        const canonical = this.loadCanonicalAlbum(parseNumericId(ref.id, "al-"), { allowMusicBrainz: false, timeoutMs: 1500 });
+        if (!canonical) return [];
+        return [
+          this.artistItemFor(canonical.deezerArtistId, canonical.artistName),
+          this.buildAlbumItem(canonical),
+          ...this.buildTrackItems(canonical),
+        ];
+      }
+      if (ref.level === "track") {
+        return this.trackWithContext(parseNumericId(ref.id, "tr-"), 1500);
+      }
+      return this.playlistItems(parseNumericId(ref.id, "pl-"), 2500);
+    } catch (err) {
+      rethrowHostFault(err);
+      if (err instanceof RateLimitError) return [];
+      throw err;
+    } finally {
+      this.seedPeekOnly = false;
+    }
+  }
+
+  /** A track as stored items: its artist, its album, the track, then the album's other tracks.
+   * Falls back to the album and track as Deezer's track record describes them. */
+  private trackWithContext(trackId: number, timeoutMs: number): KindItem[] {
+    const tr = this.dz.getTrack(trackId, timeoutMs);
+    if (!tr || !tr.album?.id || !tr.artist?.id) return [];
+    const extId = trackExternalId(tr.id);
+    const canonical = this.loadCanonicalAlbum(tr.album.id, { allowMusicBrainz: false, timeoutMs });
+    if (canonical) {
+      const tracks = this.buildTrackItems(canonical);
+      const hit = tracks.find((t) => t.id === extId);
+      if (hit) {
+        return [
+          this.artistItemFor(canonical.deezerArtistId, canonical.artistName),
+          this.buildAlbumItem(canonical),
+          hit,
+          ...tracks.filter((t) => t !== hit),
+        ];
+      }
+    }
+    const out: KindItem[] = [];
+    this.playlistTrackItems(tr, new Set<number>(), new Set<number>(), out);
+    return out;
+  }
+
+  /**
+   * GET /ether/v1/kinds/music/items/:id
+   * Directly fetches any artist, album, track, playlist, or concert item by external ID.
+   */
+  getItem(externalId: string, timeoutMs = 4000): KindItem | null {
     const arId = parseNumericId(externalId, "ar-");
     if (arId) {
-      const ar = this.dz.getArtist(arId);
+      const ar = this.dz.getArtist(arId, timeoutMs);
       if (!ar) return null;
       return this.buildArtistItem({
         deezerId: ar.id,
@@ -2558,6 +2681,16 @@ export class MusicCatalog {
     if (alId) {
       const canonical = this.loadCanonicalAlbum(alId, { allowMusicBrainz: true });
       return canonical ? this.buildAlbumItem(canonical) : null;
+    }
+
+    const trId = parseNumericId(externalId, "tr-");
+    if (trId) {
+      return this.trackWithContext(trId, timeoutMs).find((it) => it.id === externalId) || null;
+    }
+
+    const plId = parseNumericId(externalId, "pl-");
+    if (plId) {
+      return this.playlistItems(plId, timeoutMs).find((it) => it.id === externalId) || null;
     }
 
     if (externalId.startsWith("co-")) {

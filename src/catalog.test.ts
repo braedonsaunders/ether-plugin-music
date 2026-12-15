@@ -10,6 +10,7 @@ import {
   MAX_BACKFILL_QUEUE,
   MAX_BACKFILL_TRIED,
   MusicCatalog,
+  parseMusicReference,
   type StubBackfillEntry,
 } from "./catalog.ts";
 import { KVCache } from "./kv.ts";
@@ -182,6 +183,12 @@ function makeMockCatalogHost(): {
           instrumental: false,
         }),
       };
+    }
+    if (req.url.endsWith("/track/3135554")) {
+      return { status: 200, body: JSON.stringify({ id: 3135554, title: "Aerodynamic", duration: 212, track_position: 2, artist: { id: 27, name: "Daft Punk" }, album: { id: 302127, title: "Discovery", cover_xl: "https://cdn.test/disc-xl.jpg" } }) };
+    }
+    if (req.url.endsWith("/track/501")) {
+      return { status: 200, body: JSON.stringify({ id: 501, title: "Newcomer", duration: 180, artist: { id: 9001, name: "Someone New" }, album: { id: 7001, title: "Debut", cover_xl: "https://cdn.test/debut-xl.jpg" } }) };
     }
     if (req.url.includes("/artist/")) {
       const m = req.url.match(/\/artist\/(\d+)/);
@@ -1264,4 +1271,82 @@ test("an artist whose discography Deezer did not answer is not expanded as compl
   const handle = createHandler(failing);
   const res = handle({ method: "POST", path: "/ether/v1/kinds/music/expand", body: { parentId: "ar-27", level: "artist", cursor: "" } });
   assert.equal(res.status, 503);
+});
+
+test("exact references: Deezer links with or without a locale, api links, and the plugin's own ids", () => {
+  assert.deepEqual(parseMusicReference("https://www.deezer.com/en/album/302127"), { level: "album", id: "al-302127", isLink: true });
+  assert.deepEqual(parseMusicReference("https://www.deezer.com/fr-fr/track/3135554?utm_source=x"), { level: "track", id: "tr-3135554", isLink: true });
+  assert.deepEqual(parseMusicReference("deezer.com/artist/27"), { level: "artist", id: "ar-27", isLink: true });
+  assert.deepEqual(parseMusicReference("https://deezer.com/us/playlist/3155776842"), { level: "playlist", id: "pl-3155776842", isLink: true });
+  assert.deepEqual(parseMusicReference("https://api.deezer.com/album/302127"), { level: "album", id: "al-302127", isLink: true });
+  assert.deepEqual(parseMusicReference("al-302127"), { level: "album", id: "al-302127", isLink: false });
+  assert.deepEqual(parseMusicReference("tr-3135554"), { level: "track", id: "tr-3135554", isLink: false });
+  assert.deepEqual(parseMusicReference("co-daft-punk-alive-2007"), { level: "concert", id: "co-daft-punk-alive-2007", isLink: false });
+  assert.equal(parseMusicReference("https://deezer.page.link/abc123"), null, "short links need a network permission Music lacks");
+  assert.equal(parseMusicReference("https://www.deezer.com/en/show/1234"), null);
+  assert.equal(parseMusicReference("https://open.spotify.com/album/4m2880jivSbbyEGAKfITCa"), null);
+  assert.equal(parseMusicReference("daft punk discovery"), null);
+  assert.equal(parseMusicReference("al-0"), null);
+});
+
+test("search for a Deezer album link answers with that album, its artist first and its tracks", () => {
+  const { env, httpCalls } = makeMockCatalogHost();
+  const handle = createHandler(env);
+  const res = handle({ method: "POST", path: "/ether/v1/kinds/music/search", body: { query: "https://www.deezer.com/en/album/302127" } });
+  assert.equal(res.status, 200);
+  const items = (res.body as { items: KindItem[] }).items;
+  assert.deepEqual(items.map((i) => i.id), ["ar-27", "al-302127", "tr-3135553", "tr-3135554"]);
+  assert.ok(!httpCalls.some((u) => u.includes("/search/")), "no free-text search for an exact link");
+});
+
+test("search for a track id puts the track right after its album; unknown links answer nothing", () => {
+  const { env, httpCalls } = makeMockCatalogHost();
+  const handle = createHandler(env);
+  const res = handle({ method: "POST", path: "/ether/v1/kinds/music/search", body: { query: "tr-3135554" } });
+  const items = (res.body as { items: KindItem[] }).items;
+  assert.deepEqual(items.map((i) => i.id), ["ar-27", "al-302127", "tr-3135554", "tr-3135553"]);
+  assert.equal(items[2].playable, true);
+  assert.equal(items[2].parentId, "al-302127");
+
+  const before = httpCalls.length;
+  const miss = handle({ method: "POST", path: "/ether/v1/kinds/music/search", body: { query: "https://www.deezer.com/en/album/424242" } });
+  assert.deepEqual((miss.body as { items: KindItem[] }).items, []);
+  assert.ok(!httpCalls.slice(before).some((u) => u.includes("/search/")));
+});
+
+test("search for a Deezer playlist link stores its tracks, albums and artists, playlist last", () => {
+  const { env } = makeMockCatalogHost();
+  const handle = createHandler(env);
+  const res = handle({ method: "POST", path: "/ether/v1/kinds/music/search", body: { query: "https://www.deezer.com/en/playlist/3155776842" } });
+  const items = (res.body as { items: KindItem[] }).items;
+  const playlist = items[items.length - 1] as KindItem & { members: string[] };
+  assert.equal(playlist.id, "pl-3155776842");
+  assert.deepEqual(playlist.members, ["tr-3135554", "tr-501"]);
+  const at = (id: string) => items.findIndex((i) => i.id === id);
+  assert.ok(at("ar-9001") >= 0 && at("ar-9001") < at("al-7001") && at("al-7001") < at("tr-501"));
+});
+
+test("an own id Deezer does not know falls back to the normal text search", () => {
+  const { env, httpCalls } = makeMockCatalogHost();
+  const handle = createHandler(env);
+  handle({ method: "POST", path: "/ether/v1/kinds/music/search", body: { query: "co-operative-songs" } });
+  assert.ok(httpCalls.some((u) => u.includes("/search/artist")));
+});
+
+test("items/{id} answers never-synced tracks and playlists live from Deezer", () => {
+  const { env } = makeMockCatalogHost();
+  const handle = createHandler(env);
+  const tr = handle({ method: "GET", path: "/ether/v1/kinds/music/items/tr-3135554" });
+  assert.equal(tr.status, 200);
+  assert.equal((tr.body as KindItem).id, "tr-3135554");
+  assert.equal((tr.body as KindItem).parentId, "al-302127");
+  // A track whose album Deezer cannot load is described by its own track record.
+  const stub = handle({ method: "GET", path: "/ether/v1/kinds/music/items/tr-501" });
+  assert.equal(stub.status, 200);
+  assert.equal((stub.body as KindItem).parentId, "al-7001");
+  const pl = handle({ method: "GET", path: "/ether/v1/kinds/music/items/pl-3155776842" });
+  assert.equal(pl.status, 200);
+  assert.equal((pl.body as KindItem).level, "playlist");
+  const missing = handle({ method: "GET", path: "/ether/v1/kinds/music/items/tr-999999" });
+  assert.equal(missing.status, 404);
 });

@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.4.13
+
+- Paste a Deezer artist, album, track or playlist link (with or without a language part such as /en/) or a Music item id into search, and Music finds exactly that item, so Ether adds it to your library and keeps it.
+- Tracks and playlists that were never synced now open by id.
+
 ## 0.4.12
 
 Thanks to machetie for these fixes.
