@@ -21,10 +21,12 @@ const LOGIN_BACKOFF_MS = [300_000, 1_800_000, 7_200_000];
 const SESSION_TTL_SEC = 86_400;
 const LEGACY_FEED_ADDRESS = "https://scene-ftp.com/api/rss/uploads";
 const SEARCH_SCOPE = "/media/MUSIC";
+const FTP_MUSIC_SCOPES = ["/ftp/MP3", "/ftp/FLAC", "/ftp/LOSSLESS", "/ftp/MUSIC"] as const;
 const FOLDER_TTL_MS = 60 * 60 * 1000;
 const SEARCH_TTL_MS = 10 * 60 * 1000;
 const EMPTY_SEARCH_TTL_MS = 120_000;
 const SEARCH_LIMIT = 10;
+const PLAYBACK_SEARCH_LIMIT = 50;
 const LEGACY_FOLDER_READ_LIMIT = 32;
 const FEED_RETRY_MS = 1_000;
 const FEED_BACKOFF_MS = [30_000, 60_000, 120_000, 300_000];
@@ -440,14 +442,14 @@ export class WebDAVSource {
     return { authBackoff: state };
   }
 
-  private searchWithSession(terms: string, scope = ""): SearchResult {
+  private searchWithSession(terms: string, scopes: readonly string[], pageSize: number): SearchResult {
     const secrets = this.env.secret;
     if (!secrets || !this.search) return { deferred: true };
     const search = this.search;
     const query = formParameter(terms);
-    // The UI leaves scope out unless the user selects a folder.
-    const url = search.origin + search.path + `?q=${query}&page=1&pageSize=${SEARCH_LIMIT}` +
-      "&sortorder=modified&sorttype=desc" + (scope ? `&scope=${formParameter(scope)}` : "");
+    // The UI repeats scope for each selected folder and preserves its case.
+    const url = search.origin + search.path + `?q=${query}&page=1&pageSize=${pageSize}` +
+      "&sortorder=modified&sorttype=desc" + scopes.map((scope) => `&scope=${formParameter(scope)}`).join("");
 
     let attempt: SignInStatus | undefined;
     const fetch = (cookie: string): SearchResult => {
@@ -549,7 +551,7 @@ export class WebDAVSource {
   testSearch(input: string, budgetMs?: number, selectedScope = "") {
     const terms = input.trim().slice(0, 160);
     const scope = selectedScope.trim().replace(/\/+$/, "");
-    if (scope && !/^\/media\/MUSIC(?:\/(?:MP3|LOSSLESS|FLAC))?$/.test(scope)) {
+    if (scope && !/^(?:\/media\/MUSIC(?:\/(?:MP3|LOSSLESS|FLAC))?|\/ftp\/(?:MUSIC(?:\/(?:MP3|LOSSLESS|FLAC))?|MP3|LOSSLESS|FLAC))$/.test(scope)) {
       const detail = "Choose a Scene-FTP music folder for the search scope.";
       return { ok: false, detail, message: detail };
     }
@@ -558,7 +560,7 @@ export class WebDAVSource {
         : "Enter an artist and album to test Scene-FTP search.";
       return { ok: false, detail, message: detail };
     }
-    const result = this.searchWithSession(terms, scope);
+    const result = this.searchWithSession(terms, scope ? [scope] : [], SEARCH_LIMIT);
     const names = result.previewNames ?? [];
     const status = result.response?.status ?? result.authBackoff?.status;
     const signIn = this.lastSignIn();
@@ -588,7 +590,7 @@ export class WebDAVSource {
     if (!this.search || !this.share) return [];
     const terms = albumSearchTerms(album);
     if (!terms) return [];
-    const key = this.scope + ":search:v5:" + md5(terms);
+    const key = this.scope + ":search:v6:" + md5(terms);
     const noMatch = () => {
       this.searchSkipReason = `Scene-FTP search found no match for ${terms}`;
       this.searchRetryAt = this.env.now() + EMPTY_SEARCH_TTL_MS;
@@ -604,7 +606,9 @@ export class WebDAVSource {
       this.feedLookupBackoff = backoff;
       return [];
     }
-    const { response, deferred, authBackoff, rows, resultCount } = this.searchWithSession(terms);
+    const { response, deferred, authBackoff, rows, resultCount } = this.searchWithSession(
+      terms, FTP_MUSIC_SCOPES, PLAYBACK_SEARCH_LIMIT,
+    );
     if (authBackoff || deferred) {
       this.feedLookupBackoff = authBackoff ?? { stage: 0, retryAt: this.env.now() + LOGIN_INTERVAL_MS };
       if (authBackoff) this.searchSkipReason = signInReason(authBackoff.status);
@@ -624,13 +628,12 @@ export class WebDAVSource {
     if (backoff) this.cache.delete(this.feedBackoffKey);
 
     const folders = new Map<string, Folder>();
-    for (const row of rows.slice(0, SEARCH_LIMIT)) {
-      const path = row.t === "d" ? row.n : row.n.slice(0, row.n.lastIndexOf("/"));
-      // Search returns decoded web UI paths, including literal plus signs.
-      if (!path.startsWith(SEARCH_SCOPE + "/")) continue;
-      const wire = this.share.path + path.slice(1).split("/").map(encodeURIComponent).join("/").replace(/\/?$/, "/");
-      const title = this.releaseFolderTitle(wire);
-      if (title) folders.set(wire, { path: wire, title });
+    const words = normalizeText(terms).split(" ").filter(Boolean);
+    for (const row of rows.slice(0, PLAYBACK_SEARCH_LIMIT)) {
+      for (const folder of this.searchFolders(row)) {
+        const title = normalizeText(folder.title);
+        if (words.every((word) => title.includes(word))) folders.set(folder.path, folder);
+      }
     }
     const result = [...folders.values()];
     if (!result.length) noMatch();
@@ -638,6 +641,33 @@ export class WebDAVSource {
       this.cache.set(key, result, result.length ? SEARCH_TTL_MS : EMPTY_SEARCH_TTL_MS);
     }
     return result;
+  }
+
+  private searchFolders(row: SearchRow): Folder[] {
+    if (!this.share) return [];
+    const path = row.t === "d" ? row.n : row.n.slice(0, row.n.lastIndexOf("/"));
+    if (path.startsWith(SEARCH_SCOPE + "/")) {
+      const wire = this.share.path + path.slice(1).split("/").map(encodeURIComponent).join("/").replace(/\/?$/, "/");
+      const title = this.releaseFolderTitle(wire);
+      return title ? [{ path: wire, title }] : [];
+    }
+    if (!path.startsWith("/ftp/")) return [];
+    const parts = path.slice("/ftp/".length).split("/").filter(Boolean);
+    if (parts.some((part) => part === "." || part === ".." || /[\\\x00-\x1f\x7f]/.test(part))) return [];
+    const category = parts[0]?.toUpperCase();
+    if (!["MUSIC", "MP3", "FLAC", "LOSSLESS"].includes(category)) return [];
+    const title = parts.slice(1).find((part) => SCENE_NAME.test(part));
+    if (!title) return [];
+
+    // The FTP tree includes upload months. The DAV media view flattens those
+    // months and uses spaces in release names, with -FTP for duplicate copies.
+    const nestedCategory = category === "MUSIC" ? parts[1]?.toUpperCase() : category;
+    const lossless = nestedCategory === "FLAC" || nestedCategory === "LOSSLESS" ||
+      /(?:^|[-_ ])FLAC(?:[-_ ]|$)/i.test(title) || /\.flac$/i.test(row.n);
+    const section = lossless ? "LOSSLESS" : "MP3";
+    const name = title.replace(/_/g, " ");
+    const aliases = /-FTP$/i.test(name) ? [name] : [name, name + "-FTP"];
+    return aliases.map((alias) => this.musicFolder(section, alias));
   }
 
   legacyFolders(album: CanonicalAlbum): Folder[] {

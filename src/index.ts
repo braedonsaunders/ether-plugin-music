@@ -255,9 +255,11 @@ export function createHandler(env?: HostEnv, subsonicHost?: () => import("./subs
       if (path === "/ether/v1/setup/test-scene-ftp-search") {
         const input = body.query ?? body.fields?.sceneFtpSearchQuery ??
           (queryParam(req, "q") || rawSettings.sceneFtpSearchQuery);
-        const scope = typeof body.scope === "string" ? body.scope : queryParam(req, "scope");
+        const scope = body.scope ?? body.fields?.sceneFtpSearchScope ??
+          (queryParam(req, "scope") || rawSettings.sceneFtpSearchScope);
         return { status: 200, body: webdav.testSearch(
-          typeof input === "string" ? input : "", deadlineBudgetMs(req.headers, host.now()), scope,
+          typeof input === "string" ? input : "", deadlineBudgetMs(req.headers, host.now()),
+          typeof scope === "string" ? scope : "",
         ) };
       }
 

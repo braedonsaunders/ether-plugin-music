@@ -290,8 +290,9 @@ export class KVCache {
   }
 
   purgeLegacySceneIndex(): void {
-    const marker = "scene-ftp:legacy-index-removed";
+    const marker = "scene-ftp:legacy-index-removed:v2";
     if (this.get<boolean>(marker)) return;
+    this.delete("scene-ftp:legacy-index-removed");
     const prefix = "scene-ftp:index:";
     const keys = this.env.kv.list(prefix).filter((key) => key.startsWith(prefix));
     for (const key of keys) this.delete(key);

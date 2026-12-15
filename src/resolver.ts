@@ -1702,7 +1702,7 @@ export class AlbumResolver {
     const attempted = new Set<string>();
     const sameRelease = (folder: Folder) => folder.path.replace(/-FTP\/$/i, "/");
     const isDuplicate = (folder: Folder) => /-FTP$/i.test(folder.title);
-    const matchFolders = (paths: Folder[], requireHead = false): PlayableSource[] => {
+    const matchFolders = (paths: Folder[], requireHead = false, firstMatch = false): PlayableSource[] => {
       const ranked = paths
         .filter((folder) => !attempted.has(folder.path) && (isDuplicate(folder) ? duplicate : normal))
         .map((folder) => ({
@@ -1727,6 +1727,7 @@ export class AlbumResolver {
           source: webdav.source(files[index], track.durationSec, isDuplicate(folder)),
           score: score + match.quality.points + match.averageConfidence,
         });
+        if (firstMatch) break;
       }
 
       matches.sort((a, b) => b.score - a.score);
@@ -1740,7 +1741,7 @@ export class AlbumResolver {
         .map((match) => match.source);
     };
 
-    const fromFeed = matchFolders(webdav.folders(album));
+    const fromFeed = matchFolders(webdav.folders(album), false, true);
     if (fromFeed.length || !webdav.feedLookupBackoff) return fromFeed;
     const legacy = matchFolders(webdav.legacyFolders(album), true);
     if (legacy.length) return legacy;

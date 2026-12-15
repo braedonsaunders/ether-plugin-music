@@ -131,7 +131,7 @@ test("Scene-FTP retries once, backs off progressively, and keeps cached folders"
   env.now = () => now;
   env.secret = { get: () => String(now), set: () => {} };
   const album = sampleDiscoveryAlbum();
-  const cachedAlbum = { ...album, id: "al-1", title: "Different album" };
+  const cachedAlbum = { ...album, id: "al-1", title: "Discovery CD" };
   const cache = new KVCache(env);
   let requests = 0;
   let status = 200;
@@ -202,13 +202,15 @@ test("Scene-FTP skips stale search paths and plays only exact hrefs from the rel
     if (request.url.startsWith(origin + "/api/search?")) {
       const query = new URL(request.url);
       assert.equal(query.searchParams.get("q"), "daft punk discovery");
-      assert.equal(query.searchParams.get("scope"), null);
-      assert.equal(query.searchParams.get("pageSize"), "10");
+      assert.deepEqual(query.searchParams.getAll("scope"), ["/ftp/MP3", "/ftp/FLAC", "/ftp/LOSSLESS", "/ftp/MUSIC"]);
+      assert.equal(query.searchParams.get("pageSize"), "50");
       assert.equal(request.headers?.Accept, undefined);
       return { status: 200, body: JSON.stringify({ r: [
-        { t: "d", n: decodeURIComponent(stale.slice("/webdav".length, -1)) },
-        { t: "f", n: decodeURIComponent(file.slice("/webdav".length)) },
-        { t: "d", n: root.slice("/webdav".length) },
+        { t: "d", n: "/ftp/EBOOKS/2026-05/Daft_Punk-Discovery-MP3-2001-BOOK-FTP" },
+        { t: "d", n: "/ftp/MP3/2026-05/Other_Artist-Discovery-MP3-2001-GRP-FTP" },
+        { t: "d", n: "/ftp/MP3/2026-05/Daft_Punk-Discovery-MP3-2001-OLD-FTP" },
+        { t: "f", n: "/ftp/MP3/2026-04/Daft_Punk-Discovery-MP3-2001-YES-FTP/01_One More Time (Mix).mp3" },
+        { t: "d", n: "/ftp/MP3/2026-04" },
       ] }) };
     }
     assert.equal(request.method, "PROPFIND");
@@ -333,7 +335,7 @@ test("Scene-FTP reuses confirmed sessions and backs off failed sign-ins", () => 
   rejectCookie = true;
   assert.equal(lookup(3), undefined);
   assert.deepEqual([logins, confirmations, searches], [2, 2, 4]);
-  assert.equal([...kvMap.keys()].filter((key) => key.includes(":search:v5:")).length, 3);
+  assert.equal([...kvMap.keys()].filter((key) => key.includes(":search:v6:")).length, 3);
   now += 31_000;
   rejectCookie = true;
   rejectLogin = true;
@@ -383,6 +385,7 @@ test("Scene-FTP search diagnoses an empty result, expires it in two minutes, and
   cache.set(`album_v2:${album.id}`, album, 3_600_000);
   kvMap.set("scene-ftp:index:v3:LOSSLESS:snapshot", "fixture");
   kvMap.set("scene-ftp:index:v3:MP3:attempt", "fixture");
+  kvMap.set("scene-ftp:legacy-index-removed", JSON.stringify({ v: true, exp: now + 60_000 }));
   kvMap.set("scene-ftp:other-setting", "keep");
   const logs: string[] = [];
   env.log = (...args) => { logs.push(args.map(String).join(" ")); };
@@ -395,7 +398,7 @@ test("Scene-FTP search diagnoses an empty result, expires it in two minutes, and
     const results = query === "Fixture Words" ? Array.from({ length: 6 }, (_, i) => ({
       n: `/media/MUSIC/MP3/Fixture-${i + 1}`, t: "d",
     })) : [];
-    if (query === "Fixture Words") assert.equal(url.searchParams.get("scope"), "/media/MUSIC/MP3");
+    if (query === "Fixture Words") assert.equal(url.searchParams.get("scope"), "/ftp/FLAC");
     return { status: 200, body: JSON.stringify({ sessionToken: "sensitive-placeholder", r: results }) };
   };
   withFakeSceneLogin(env);
@@ -407,6 +410,7 @@ test("Scene-FTP search diagnoses an empty result, expires it in two minutes, and
   assert.equal(resolve().reason, "Scene-FTP search found no match for pink floyd pompeii");
   assert.equal(kvMap.has("scene-ftp:index:v3:LOSSLESS:snapshot"), false);
   assert.equal(kvMap.has("scene-ftp:index:v3:MP3:attempt"), false);
+  assert.equal(kvMap.has("scene-ftp:legacy-index-removed"), false);
   assert.equal(kvMap.get("scene-ftp:other-setting"), "keep");
   now += 119_000;
   resolve();
@@ -420,7 +424,7 @@ test("Scene-FTP search diagnoses an empty result, expires it in two minutes, and
 
   const action = handle({
     method: "POST", path: "/ether/v1/setup/test-scene-ftp-search",
-    body: { fields: { sceneFtpSearchQuery: "Fixture Words" }, scope: "/media/MUSIC/MP3/" },
+    body: { fields: { sceneFtpSearchQuery: "Fixture Words", sceneFtpSearchScope: "/ftp/FLAC/" } },
   }).body as {
     ok: boolean; status: number; resultCount: number; names: string[]; detail: string;
     bodyKeys: string[]; bodyPreview: string; loginStatus: number; sessionStatus: number; cookiePresent: boolean;

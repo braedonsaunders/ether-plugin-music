@@ -268,6 +268,12 @@
           "title": "Scene-FTP search text",
           "maxLength": 160
         },
+        "sceneFtpSearchScope": {
+          "key": "sceneFtpSearchScope",
+          "type": "string",
+          "title": "Scene-FTP search scope",
+          "maxLength": 80
+        },
         "webdavConnections": {
           "type": "integer",
           "title": "$t:scene_ftp_connections",
@@ -283,7 +289,7 @@
           {
             "key": "test-scene-ftp-search",
             "label": "Test Scene-FTP search",
-            "fields": ["sceneFtpSearchQuery"],
+            "fields": ["sceneFtpSearchQuery", "sceneFtpSearchScope"],
             "test": "/ether/v1/setup/test-scene-ftp-search",
             "required": false
           }
@@ -966,7 +972,8 @@
             "webdavUsername",
             "webdavPassword",
             "webdavConnections",
-            "sceneFtpSearchQuery"
+            "sceneFtpSearchQuery",
+            "sceneFtpSearchScope"
           ],
           "testRoute": "/ether/v1/setup/test-scene-ftp-search"
         },
