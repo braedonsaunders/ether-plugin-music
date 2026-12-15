@@ -1,7 +1,7 @@
 {
   "id": "ether.music",
   "name": "Music",
-  "version": "0.4.9",
+  "version": "0.4.10",
   "description": "Curated music discovery, live catalogue search across artists, albums, tracks and video concerts, playback through Scene-FTP, your Ether indexers and debrid sources, and a Subsonic / OpenSubsonic server for Symfonium, Feishin, Amperfy, Substreamer and other Subsonic apps.",
   "ether": {
     "protocol": 1,
@@ -272,6 +272,7 @@
           "key": "sceneFtpSearchScope",
           "type": "string",
           "title": "Scene-FTP search scope",
+          "placeholder": "/ftp/MP3, /ftp/FLAC, /ftp/LOSSLESS",
           "maxLength": 80
         },
         "webdavConnections": {

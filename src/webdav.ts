@@ -1,4 +1,4 @@
-import { KVCache } from "./kv.ts";
+import { DAY_MS, KVCache } from "./kv.ts";
 import { md5 } from "./md5.ts";
 import { coreReleaseTitle, indexerQueryText, normalizeText } from "./normalize.ts";
 import type {
@@ -21,8 +21,8 @@ const LOGIN_BACKOFF_MS = [300_000, 1_800_000, 7_200_000];
 const SESSION_TTL_SEC = 86_400;
 const LEGACY_FEED_ADDRESS = "https://scene-ftp.com/api/rss/uploads";
 const SEARCH_SCOPE = "/media/MUSIC";
-const FTP_MUSIC_SCOPES = ["/ftp/MP3", "/ftp/FLAC", "/ftp/LOSSLESS", "/ftp/MUSIC"] as const;
-const FOLDER_TTL_MS = 60 * 60 * 1000;
+const FTP_MUSIC_SCOPES = ["/ftp/MP3", "/ftp/FLAC", "/ftp/LOSSLESS"] as const;
+const FOLDER_TTL_MS = DAY_MS;
 const SEARCH_TTL_MS = 10 * 60 * 1000;
 const EMPTY_SEARCH_TTL_MS = 120_000;
 const SEARCH_LIMIT = 10;
@@ -82,6 +82,11 @@ function displaySearchName(value: string): string {
     .split(/[?#]/, 1)[0].replace(/[\s\p{Cc}]+/gu, " ").slice(0, 200);
 }
 
+function boundedUtf8(value: string, maxBytes: number): string {
+  const bytes = new TextEncoder().encode(value);
+  return new TextDecoder().decode(bytes.slice(0, maxBytes)).replace(/\ufffd$/, "");
+}
+
 function responsePreview(body: unknown, redact: (value: string) => string): string {
   const clean = (value: unknown, key = "", depth = 0): unknown => {
     if (/cookie|token|secret|password|passphrase|authorization|credential|api.?key|csrf|session.?id/i.test(key))
@@ -95,8 +100,7 @@ function responsePreview(body: unknown, redact: (value: string) => string): stri
     return Object.fromEntries(Object.entries(value).slice(0, 24).map(([name, item]) =>
       [bodyKey(redact(name)), clean(item, name, depth + 1)]));
   };
-  const bytes = new TextEncoder().encode(JSON.stringify(clean(body)));
-  return new TextDecoder().decode(bytes.slice(0, 300)).replace(/\ufffd$/, "");
+  return boundedUtf8(JSON.stringify(clean(body)), 300);
 }
 
 function httpStatus(status?: number): string {
@@ -254,6 +258,9 @@ export class WebDAVSource {
   missingFolderUntil?: number;
   searchSkipReason?: string;
   searchRetryAt?: number;
+  searchMs = 0;
+  folderListingMs = 0;
+  folderListingRequests = 0;
 
   private get feedBackoffKey(): string {
     return this.scope + ":search-backoff:v4";
@@ -338,6 +345,9 @@ export class WebDAVSource {
     this.missingFolderUntil = undefined;
     this.searchSkipReason = undefined;
     this.searchRetryAt = undefined;
+    this.searchMs = 0;
+    this.folderListingMs = 0;
+    this.folderListingRequests = 0;
     if (
       !this.enabled ||
       !this.share ||
@@ -381,7 +391,15 @@ export class WebDAVSource {
     };
   }
 
-  noteRefusedPlayback(): void {
+  noteRefusedPlayback(albumId: string): void {
+    if (albumId) {
+      const prefix = this.albumFolderPrefix(albumId);
+      for (const key of this.env.kv.list(prefix)) {
+        if (!key.startsWith(prefix)) continue;
+        for (const folder of this.cache.get<Folder[]>(key) ?? []) this.cache.delete(this.folderListingKey(folder.path));
+        this.cache.delete(key);
+      }
+    }
     this.pause(
       "Scene-FTP could not open the track. Check its sign-in, download allowance, and connection limit.",
       30_000,
@@ -396,8 +414,11 @@ export class WebDAVSource {
   }
 
   private request(req: HttpFetchRequest, basic = true) {
-    const remaining = this.deadline - this.env.now();
+    const startedAt = this.env.now();
+    const remaining = this.deadline - startedAt;
     if (remaining < 100) return;
+    const listing = req.method === "PROPFIND";
+    if (listing) this.folderListingRequests++;
     try {
       return this.env.http.fetch({
         ...req,
@@ -407,6 +428,8 @@ export class WebDAVSource {
     } catch {
       // The host logs denied permissions. Error messages can contain private addresses.
       return;
+    } finally {
+      if (listing) this.folderListingMs += this.env.now() - startedAt;
     }
   }
 
@@ -454,12 +477,14 @@ export class WebDAVSource {
     let attempt: SignInStatus | undefined;
     const fetch = (cookie: string): SearchResult => {
       if (this.deadline - this.env.now() < 100) return { deferred: true };
+      const startedAt = this.env.now();
       const response = this.request({ url, headers: { Cookie: cookie } }, false);
+      this.searchMs += this.env.now() - startedAt;
       let rows: SearchRow[] | undefined;
       let resultCount: number | undefined;
       let bodyKeys: string[] | undefined;
       let bodyPreview: string | undefined;
-      let previewNames: string[] | undefined;
+      let resultNames: string[] | undefined;
       const cookieValues = cookie.split(/;\s*/).map((pair) => pair.slice(pair.indexOf("=") + 1)).filter(Boolean);
       const redact = (value: string) => cookieValues.reduce(
         (safe, secret) => safe.replaceAll(secret, "[redacted]"), value);
@@ -473,8 +498,8 @@ export class WebDAVSource {
             const parsedRows: SearchRow[] = data.r.filter((row: unknown): row is SearchRow =>
               Boolean(row && typeof row === "object" && "n" in row && typeof row.n === "string"));
             rows = parsedRows;
-            previewNames = parsedRows.slice(0, 5).map((row) =>
-              displaySearchName(redact(row.n)).split("/").filter(Boolean).pop()?.slice(0, 65) ?? "");
+            resultNames = parsedRows.map((row) =>
+              displaySearchName(redact(row.n)).split("/").filter(Boolean).pop() ?? "");
           }
         } catch {
           const contentType = Object.entries(response.headers ?? {}).find(([key]) =>
@@ -484,9 +509,15 @@ export class WebDAVSource {
         }
       }
       this.env.log("info", `Scene-FTP search ${JSON.stringify(terms)}: ${httpStatus(response?.status)}, results ${resultCount ?? "unavailable"}. ${url.slice(url.indexOf("?"))}`);
+      if (resultNames?.length) {
+        this.env.log("info", "Scene-FTP search results", boundedUtf8(resultNames.join(" | "), 2048));
+      }
       const signIn = attempt ?? this.lastSignIn();
       this.env.log("debug", `Scene-FTP search diagnostics: login ${httpStatus(signIn?.loginStatus)}, session ${httpStatus(signIn?.sessionStatus)}, cookie present; JSON keys ${bodyKeys?.join(", ") || "none"}; body ${bodyPreview ?? "unavailable"}`);
-      return { response, rows, resultCount, bodyKeys, bodyPreview, previewNames, cookiePresent: true };
+      return {
+        response, rows, resultCount, bodyKeys, bodyPreview, cookiePresent: true,
+        previewNames: resultNames?.slice(0, 5).map((name) => name.slice(0, 65)),
+      };
     };
 
     try {
@@ -551,7 +582,7 @@ export class WebDAVSource {
   testSearch(input: string, budgetMs?: number, selectedScope = "") {
     const terms = input.trim().slice(0, 160);
     const scope = selectedScope.trim().replace(/\/+$/, "");
-    if (scope && !/^(?:\/media\/MUSIC(?:\/(?:MP3|LOSSLESS|FLAC))?|\/ftp\/(?:MUSIC(?:\/(?:MP3|LOSSLESS|FLAC))?|MP3|LOSSLESS|FLAC))$/.test(scope)) {
+    if (scope && !/^(?:\/media\/MUSIC(?:\/(?:MP3|LOSSLESS|FLAC))?|\/ftp\/(?:MP3|LOSSLESS|FLAC))$/.test(scope)) {
       const detail = "Choose a Scene-FTP music folder for the search scope.";
       return { ok: false, detail, message: detail };
     }
@@ -560,7 +591,8 @@ export class WebDAVSource {
         : "Enter an artist and album to test Scene-FTP search.";
       return { ok: false, detail, message: detail };
     }
-    const result = this.searchWithSession(terms, scope ? [scope] : [], SEARCH_LIMIT);
+    const scopes = scope ? [scope] : FTP_MUSIC_SCOPES;
+    const result = this.searchWithSession(terms, scopes, SEARCH_LIMIT);
     const names = result.previewNames ?? [];
     const status = result.response?.status ?? result.authBackoff?.status;
     const signIn = this.lastSignIn();
@@ -579,6 +611,7 @@ export class WebDAVSource {
       sessionStatus: signIn?.sessionStatus ?? null,
       cookiePresent,
       scope,
+      scopes,
       resultCount: result.resultCount,
       names,
       bodyKeys: result.bodyKeys ?? [],
@@ -590,7 +623,7 @@ export class WebDAVSource {
     if (!this.search || !this.share) return [];
     const terms = albumSearchTerms(album);
     if (!terms) return [];
-    const key = this.scope + ":search:v6:" + md5(terms);
+    const key = this.scope + ":search:v7:" + md5(terms);
     const noMatch = () => {
       this.searchSkipReason = `Scene-FTP search found no match for ${terms}`;
       this.searchRetryAt = this.env.now() + EMPTY_SEARCH_TTL_MS;
@@ -740,10 +773,28 @@ export class WebDAVSource {
     return [...folders.values()];
   }
 
+  private albumFolderPrefix(albumId: string): string {
+    return this.scope + ":album-folders:" + md5(albumId) + ":";
+  }
+
+  private folderListingKey(path: string): string {
+    return this.scope + ":folder:v2:" + md5(safePath(path) ?? path);
+  }
+
+  cachedAlbumFolders(albumId: string, selection: string): Folder[] {
+    const folders = this.cache.get<Folder[]>(this.albumFolderPrefix(albumId) + selection);
+    return folders?.filter((folder) =>
+      this.cache.get<{ files: AudioFile[] }>(this.folderListingKey(folder.path))?.files?.length) ?? [];
+  }
+
+  rememberAlbumFolders(albumId: string, selection: string, folders: Folder[]): void {
+    this.cache.set(this.albumFolderPrefix(albumId) + selection, folders, DAY_MS);
+  }
+
   files(folder: Folder, requireHead = false): AudioFile[] {
     if (!this.share || !this.releaseFolderTitle(folder.path) || /[?#\s]/.test(folder.path)) return [];
     const canonicalFolder = safePath(folder.path)!;
-    const key = this.scope + ":folder:v2:" + md5(canonicalFolder);
+    const key = this.folderListingKey(folder.path);
     const cached = this.cache.get<{ files: AudioFile[]; missingUntil?: number }>(key);
     if (cached) {
       if (cached.missingUntil) this.noteMissingFolder(cached.missingUntil);

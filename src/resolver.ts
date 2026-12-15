@@ -1551,8 +1551,10 @@ export class AlbumResolver {
     const skipDuplicate = excluded.delete(WebDAVSource.duplicateId);
     const skipQobuz = excluded.delete("qobuz");
     const hostRefused = hostRefusedIds(req);
-    if (skipWebDAV && hostRefused.has(WebDAVSource.id)) this.webdav?.noteRefusedPlayback();
-    if (skipDuplicate && hostRefused.has(WebDAVSource.duplicateId)) this.webdav?.noteRefusedPlayback();
+    if ((skipWebDAV && hostRefused.has(WebDAVSource.id)) ||
+      (skipDuplicate && hostRefused.has(WebDAVSource.duplicateId))) {
+      this.webdav?.noteRefusedPlayback(String(item.parentId || item.hints?.albumId || ""));
+    }
 
     // Scene-FTP can be retried explicitly when Ether opens a saved source ID.
     // Preserve the configured order of its fallbacks, including Qobuz.
@@ -1586,7 +1588,13 @@ export class AlbumResolver {
         const normal = !skipWebDAV && (!req.source || req.source === WebDAVSource.id);
         const duplicate = !skipDuplicate && (!req.source || req.source === WebDAVSource.duplicateId);
         if ((normal || duplicate) && item.level === "track" && this.webdav?.start(budgetMs)) {
+          const startedAt = this.env.now();
           const sources = this.resolveWebDAV(item, this.webdav, normal, duplicate);
+          this.env.log(
+            "info",
+            `Scene-FTP resolve took ${this.env.now() - startedAt} ms, search ${this.webdav.searchMs} ms, ` +
+              `PROPFIND ${this.webdav.folderListingMs} ms in ${this.webdav.folderListingRequests} requests.`,
+          );
           if (sources.length) return { sources, ttlSec: 60 };
           const backoff = this.webdav.feedLookupBackoff;
           const missingUntil = this.webdav.missingFolderUntil;
@@ -1698,11 +1706,14 @@ export class AlbumResolver {
     const track = album?.tracks.find((candidate) => candidate.id === item.id);
     if (!album || !track) return [];
     const pref = this.settings.qualityPreference;
+    const selection = `${pref}:${Number(normal)}:${Number(duplicate)}`;
     type Folder = ReturnType<WebDAVSource["folders"]>[number];
     const attempted = new Set<string>();
     const sameRelease = (folder: Folder) => folder.path.replace(/-FTP\/$/i, "/");
     const isDuplicate = (folder: Folder) => /-FTP$/i.test(folder.title);
-    const matchFolders = (paths: Folder[], requireHead = false, firstMatch = false): PlayableSource[] => {
+    const matchFolders = (
+      paths: Folder[], requireHead = false, firstMatch = false, fromAlbumCache = false,
+    ): PlayableSource[] => {
       const ranked = paths
         .filter((folder) => !attempted.has(folder.path) && (isDuplicate(folder) ? duplicate : normal))
         .map((folder) => ({
@@ -1735,12 +1746,16 @@ export class AlbumResolver {
       if (!best) return [];
       // Keep the alternate copy for an open-time failure. The regular copy
       // comes first whenever both map this exact track in the same release.
-      return matches
+      const ordered = matches
         .filter((match) => sameRelease(match.folder) === sameRelease(best.folder))
-        .sort((a, b) => Number(isDuplicate(a.folder)) - Number(isDuplicate(b.folder)))
-        .map((match) => match.source);
+        .sort((a, b) => Number(isDuplicate(a.folder)) - Number(isDuplicate(b.folder)));
+      if (!fromAlbumCache) webdav.rememberAlbumFolders(albumId, selection, ordered.map((match) => match.folder));
+      this.env.log("info", "Scene-FTP chose release folder", ordered[0].folder.path, fromAlbumCache ? "cached" : "matched");
+      return ordered.map((match) => match.source);
     };
 
+    const cached = matchFolders(webdav.cachedAlbumFolders(albumId, selection), false, false, true);
+    if (cached.length) return cached;
     const fromFeed = matchFolders(webdav.folders(album), false, true);
     if (fromFeed.length || !webdav.feedLookupBackoff) return fromFeed;
     const legacy = matchFolders(webdav.legacyFolders(album), true);

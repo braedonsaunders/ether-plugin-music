@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.4.10
+
+- Fix Scene-FTP search so Music can find and play matching releases.
+- Remove folder indexing. Music checks only the release folders it needs.
+- Give a plain reason in History when Scene-FTP is skipped.
+- Add a Test Scene-FTP search button in settings.
+
 ## 0.4.9
 
 - Scene-FTP retries a temporary search failure after a second, then waits up to five minutes between attempts if the site is still down. Music can still play from folders it already knows about. Check the integration for the next retry time.

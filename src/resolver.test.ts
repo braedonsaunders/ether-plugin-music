@@ -188,6 +188,10 @@ test("Scene-FTP retries once, backs off progressively, and keeps cached folders"
 test("Scene-FTP skips stale search paths and plays only exact hrefs from the release listing", () => {
   const settings = { webdavUsername: "fixture", playbackSources: ["webdav"] };
   const { env } = makeFakeHost({ settings });
+  let now = env.now();
+  env.now = () => now;
+  const logs: string[] = [];
+  env.log = (...args) => { logs.push(args.map(String).join(" ")); };
   env.secret = { get: () => String(env.now()), set: () => {} };
   const album = sampleDiscoveryAlbum();
   const origin = "https://scene-ftp.com";
@@ -200,9 +204,10 @@ test("Scene-FTP skips stale search paths and plays only exact hrefs from the rel
   const listed: string[] = [];
   env.http.fetch = (request) => {
     if (request.url.startsWith(origin + "/api/search?")) {
+      now += 420;
       const query = new URL(request.url);
       assert.equal(query.searchParams.get("q"), "daft punk discovery");
-      assert.deepEqual(query.searchParams.getAll("scope"), ["/ftp/MP3", "/ftp/FLAC", "/ftp/LOSSLESS", "/ftp/MUSIC"]);
+      assert.deepEqual(query.searchParams.getAll("scope"), ["/ftp/MP3", "/ftp/FLAC", "/ftp/LOSSLESS"]);
       assert.equal(query.searchParams.get("pageSize"), "50");
       assert.equal(request.headers?.Accept, undefined);
       return { status: 200, body: JSON.stringify({ r: [
@@ -217,6 +222,7 @@ test("Scene-FTP skips stale search paths and plays only exact hrefs from the rel
     assert.equal(request.headers?.Depth, "1");
     assert.ok(request.url === origin + stale || request.url === origin + live);
     listed.push(request.url);
+    now += 160;
     if (request.url === origin + stale || !available) return { status: 404, body: "" };
     const hrefs = [file, ...album.tracks.slice(1).map((track) =>
       live + track.trackNumber + "_" + encodeURIComponent(track.title) + ".mp3"),
@@ -227,15 +233,20 @@ test("Scene-FTP skips stale search paths and plays only exact hrefs from the rel
 
   withFakeSceneLogin(env);
   const cache = new KVCache(env);
-  cache.set(`album_v2:${album.id}`, album, 3_600_000);
+  cache.set(`album_v2:${album.id}`, album, 48 * 3_600_000);
   const handle = createHandler(env);
-  const resolve = () => handle({
-    method: "POST", path: "/ether/v1/kinds/music/resolve", body: { item: trackItemFor(album, 0) },
+  const resolve = (trackIndex = 0) => handle({
+    method: "POST", path: "/ether/v1/kinds/music/resolve", body: { item: trackItemFor(album, trackIndex) },
   }).body as { sources: Array<{ url: string }>; reason?: string };
 
   assert.equal(resolve().sources[0]?.url, origin + file);
   assert.equal(resolve().sources[0]?.url, origin + file);
   assert.deepEqual(listed.sort(), [origin + stale, origin + live].sort());
+  assert.ok(logs.some((line) => line.includes("search 420 ms, PROPFIND 320 ms in 2 requests")));
+  now += 23 * 3_600_000;
+  assert.equal(resolve(1).sources[0]?.url, origin + live + "2_Aerodynamic.mp3");
+  assert.equal(listed.length, 2);
+  assert.ok(logs.some((line) => line.includes("search 0 ms, PROPFIND 0 ms in 0 requests")));
 
   available = false;
   for (const key of env.kv.list("dav_v1:").filter((key) => key.includes(":folder:v2:"))) env.kv.delete(key);
@@ -335,7 +346,7 @@ test("Scene-FTP reuses confirmed sessions and backs off failed sign-ins", () => 
   rejectCookie = true;
   assert.equal(lookup(3), undefined);
   assert.deepEqual([logins, confirmations, searches], [2, 2, 4]);
-  assert.equal([...kvMap.keys()].filter((key) => key.includes(":search:v6:")).length, 3);
+  assert.equal([...kvMap.keys()].filter((key) => key.includes(":search:v7:")).length, 3);
   now += 31_000;
   rejectCookie = true;
   rejectLogin = true;
@@ -399,6 +410,9 @@ test("Scene-FTP search diagnoses an empty result, expires it in two minutes, and
       n: `/media/MUSIC/MP3/Fixture-${i + 1}`, t: "d",
     })) : [];
     if (query === "Fixture Words") assert.equal(url.searchParams.get("scope"), "/ftp/FLAC");
+    if (query === "Fixture Default") {
+      assert.deepEqual(url.searchParams.getAll("scope"), ["/ftp/MP3", "/ftp/FLAC", "/ftp/LOSSLESS"]);
+    }
     return { status: 200, body: JSON.stringify({ sessionToken: "sensitive-placeholder", r: results }) };
   };
   withFakeSceneLogin(env);
@@ -440,6 +454,13 @@ test("Scene-FTP search diagnoses an empty result, expires it in two minutes, and
   assert.ok(!action.bodyPreview.includes("sensitive-placeholder"));
   assert.ok(logs.every((line) => !line.includes("sensitive-placeholder")));
   assert.deepEqual([action.loginStatus, action.sessionStatus, action.cookiePresent], [200, 200, true]);
+  assert.ok(logs.some((line) => line.includes("Scene-FTP search results") && line.includes("Fixture-6")));
+  const defaultScope = handle({
+    method: "POST", path: "/ether/v1/setup/test-scene-ftp-search",
+    body: { fields: { sceneFtpSearchQuery: "Fixture Default" } },
+  }).body as { ok: boolean; scopes: string[] };
+  assert.equal(defaultScope.ok, true);
+  assert.deepEqual(defaultScope.scopes, ["/ftp/MP3", "/ftp/FLAC", "/ftp/LOSSLESS"]);
 });
 
 function trackItemFor(album: CanonicalAlbum, trackIdx: number): KindItem {
