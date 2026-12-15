@@ -1593,11 +1593,11 @@ export class AlbumResolver {
           if (backoff?.stage === -1 && !missingUntil) {
             return { pending: true, retryInMs: Math.max(1, backoff.retryAt - this.env.now()), sources: [] };
           }
-          sceneRetryAt = backoff?.retryAt;
+          sceneRetryAt = backoff?.retryAt ?? this.webdav.searchRetryAt;
           if (missingUntil) sceneRetryAt = Math.min(sceneRetryAt ?? missingUntil, missingUntil);
-          sceneSkipReason = missingUntil
+          sceneSkipReason = this.webdav.searchSkipReason ?? (missingUntil
             ? "Scene-FTP was skipped because it could not find the release folder."
-            : backoff ? "Scene-FTP was skipped because its search is temporarily unavailable." : undefined;
+            : backoff ? "Scene-FTP was skipped because its search is temporarily unavailable." : undefined);
           if (sceneSkipReason) this.env.log("info", sceneSkipReason, item.id);
         }
       } else if (source === "qobuz") {

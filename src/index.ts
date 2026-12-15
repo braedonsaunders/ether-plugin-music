@@ -60,6 +60,8 @@ export function createHandler(env?: HostEnv, subsonicHost?: () => import("./subs
     const body = parseBody(req);
 
     try {
+      if (path === "/health" || path === "/ether/health" || path === "/ether/v1/kinds/music/resolve" ||
+        path === "/ether/v1/setup/test-scene-ftp-search") cache.purgeLegacySceneIndex();
       // Health, configure, and test routes (EPP/1)
       if (path === "/health" || path === "/ether/health") {
         // Playback has under two seconds for Qobuz, too little to download the
@@ -69,7 +71,8 @@ export function createHandler(env?: HostEnv, subsonicHost?: () => import("./subs
         return { status: 200, body: {
           ok: true,
           status: feed ? "attention" : "ok",
-          reason: feed?.message,
+          reason: feed?.message ?? webdav.signInStatusText(),
+          sceneFtpSignIn: webdav.lastSignIn(),
           plugin: "ether.music",
           version: PLUGIN_VERSION,
         } };
@@ -249,15 +252,23 @@ export function createHandler(env?: HostEnv, subsonicHost?: () => import("./subs
         return { status: 200, body: resolver.resolve(resolveReq, deadlineBudgetMs(req.headers, host.now())) };
       }
 
+      if (path === "/ether/v1/setup/test-scene-ftp-search") {
+        const input = body.query ?? body.fields?.sceneFtpSearchQuery ??
+          (queryParam(req, "q") || rawSettings.sceneFtpSearchQuery);
+        return { status: 200, body: webdav.testSearch(typeof input === "string" ? input : "", deadlineBudgetMs(req.headers, host.now())) };
+      }
+
       if (path === "/ether/action/scene-ftp-status" || path === "/ether/v1/setup/test-scene-ftp") {
         const feed = webdav.feedStatus();
-        if (feed) return { status: 200, body: { ok: false, ...feed } };
-        const status = webdav.connectionStatus() ?? null;
-        const ok = status === 200 || status === 207;
+        const signIn = webdav.lastSignIn();
+        if (feed) return { status: 200, body: { ok: false, ...feed, signIn } };
+        const status = webdav.connectionStatus() ?? signIn?.sessionStatus ?? null;
+        const ok = signIn?.confirmed === true || status === 200 || status === 207;
         return { status: 200, body: {
           ok,
           status,
-          message: ok ? "Connected to Scene-FTP" : "Play a track to check your Scene-FTP connection.",
+          signIn,
+          message: webdav.signInStatusText() ?? (ok ? "Connected to Scene-FTP" : "Play a track to check your Scene-FTP connection."),
         } };
       }
 

@@ -263,6 +263,12 @@
           "title": "$t:scene_ftp_password",
           "kind": "secret"
         },
+        "sceneFtpSearchQuery": {
+          "key": "sceneFtpSearchQuery",
+          "type": "string",
+          "title": "Scene-FTP search text",
+          "maxLength": 160
+        },
         "webdavConnections": {
           "type": "integer",
           "title": "$t:scene_ftp_connections",
@@ -273,6 +279,17 @@
       }
     },
     "contributes": {
+      "setup": {
+        "steps": [
+          {
+            "key": "test-scene-ftp-search",
+            "label": "Test Scene-FTP search",
+            "fields": ["sceneFtpSearchQuery"],
+            "test": "/ether/v1/setup/test-scene-ftp-search",
+            "required": false
+          }
+        ]
+      },
       "mediaKinds": [
         {
           "key": "music",
@@ -949,9 +966,10 @@
           "settings": [
             "webdavUsername",
             "webdavPassword",
-            "webdavConnections"
+            "webdavConnections",
+            "sceneFtpSearchQuery"
           ],
-          "testRoute": "/ether/v1/setup/test-scene-ftp"
+          "testRoute": "/ether/v1/setup/test-scene-ftp-search"
         },
         {
           "key": "qobuz",

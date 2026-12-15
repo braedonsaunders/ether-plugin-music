@@ -23,6 +23,7 @@ const LEGACY_FEED_ADDRESS = "https://scene-ftp.com/api/rss/uploads";
 const SEARCH_SCOPE = "/media/MUSIC";
 const FOLDER_TTL_MS = 60 * 60 * 1000;
 const SEARCH_TTL_MS = 10 * 60 * 1000;
+const EMPTY_SEARCH_TTL_MS = 120_000;
 const SEARCH_LIMIT = 10;
 const LEGACY_FOLDER_READ_LIMIT = 32;
 const FEED_RETRY_MS = 1_000;
@@ -41,10 +42,41 @@ interface SearchSession {
   cookie: string;
 }
 
+interface SearchRow {
+  n: string;
+  t?: string;
+}
+
+interface SignInStatus {
+  loginStatus?: number;
+  sessionStatus?: number;
+  cookiePresent: boolean;
+  confirmed: boolean;
+}
+
 interface SearchResult {
   response?: HttpFetchResponse;
+  rows?: SearchRow[];
+  resultCount?: number;
   deferred?: boolean;
   authBackoff?: FeedBackoff;
+}
+
+function httpStatus(status?: number): string {
+  return status ? `HTTP ${status}` : "no response";
+}
+
+function signInReason(status?: number): string {
+  return status ? `Scene-FTP sign-in failed (HTTP ${status})` : "Scene-FTP sign-in failed";
+}
+
+function albumSearchTerms(album: CanonicalAlbum): string {
+  const artist = indexerQueryText(album.artistName).toLowerCase().split(" ");
+  const title = indexerQueryText(coreReleaseTitle(album.title)).toLowerCase().split(" ");
+  const romanEdition = /^(?=[mdclxvi]{4,}$)m{0,4}(?:cm|cd|d?c{0,3})(?:xc|xl|l?x{0,3})(?:ix|iv|v?i{0,3})$/;
+  const meaningful = title.filter((word) => !/^(?:a|an|at|of|the|live|mix|remix|remaster(?:ed)?|(?:19|20)\d{2})$/.test(word) &&
+    !romanEdition.test(word));
+  return [...new Set([...artist, ...meaningful])].filter(Boolean).join(" ") || album.title.trim();
 }
 
 function sessionCookies(headers: HttpFetchResponse["headers"], now: number) {
@@ -183,6 +215,8 @@ export class WebDAVSource {
   private deadline = 0;
   feedLookupBackoff?: FeedBackoff;
   missingFolderUntil?: number;
+  searchSkipReason?: string;
+  searchRetryAt?: number;
 
   private get feedBackoffKey(): string {
     return this.scope + ":search-backoff:v4";
@@ -192,12 +226,33 @@ export class WebDAVSource {
     return this.scope + ":search-sign-in";
   }
 
+  private get signInStatusKey(): string {
+    return this.scope + ":search-last-sign-in";
+  }
+
+  lastSignIn(): SignInStatus | undefined {
+    if (!this.enabled || !this.username) return;
+    return this.cache.get<SignInStatus>(this.signInStatusKey) ?? undefined;
+  }
+
+  signInStatusText(): string | undefined {
+    const state = this.lastSignIn();
+    if (!state) {
+      if (!this.enabled || !this.username) return;
+      try {
+        if (this.readSession()) return "Scene-FTP is using a saved search session.";
+      } catch { /* Keep the health route available if secret access is denied. */ }
+      return "Scene-FTP sign-in has not been attempted yet.";
+    }
+    return `Scene-FTP sign-in: login ${httpStatus(state.loginStatus)}, session ${httpStatus(state.sessionStatus)}, cookie ${state.cookiePresent ? "present" : "absent"}.`;
+  }
+
   feedStatus(): { message: string; retryAt: number; status?: number } | undefined {
     if (!this.enabled || !this.username) return;
     const auth = this.cache.getStale<FeedBackoff>(this.authBackoffKey);
     if (auth) {
       return {
-        message: "Scene-FTP sign-in failed: check username and password.",
+        message: signInReason(auth.status) + ": check username and password.",
         retryAt: auth.retryAt,
         status: auth.status,
       };
@@ -241,9 +296,11 @@ export class WebDAVSource {
     ]));
   }
 
-  start(budgetMs?: number): boolean {
+  start(budgetMs?: number, searchTest = false): boolean {
     this.feedLookupBackoff = undefined;
     this.missingFolderUntil = undefined;
+    this.searchSkipReason = undefined;
+    this.searchRetryAt = undefined;
     if (
       !this.enabled ||
       !this.share ||
@@ -252,7 +309,7 @@ export class WebDAVSource {
       this.search.origin !== this.share.origin ||
       !this.username ||
       this.username.includes(":") ||
-      this.cache.get(this.scope + ":pause")
+      (!searchTest && this.cache.get(this.scope + ":pause"))
     )
       return false;
     try {
@@ -261,7 +318,8 @@ export class WebDAVSource {
       this.authorization = basicAuth(this.username, password);
       // Reserve time for the resolver's ordinary sources when the share misses.
       this.deadline =
-        this.env.now() + Math.min(REQUEST_BUDGET_MS, (budgetMs ?? 5000) - 3000);
+        this.env.now() + (searchTest ? Math.min(4000, (budgetMs ?? 5000) - 100) :
+          Math.min(REQUEST_BUDGET_MS, (budgetMs ?? 5000) - 3000));
       return this.deadline > this.env.now();
     } catch {
       return false;
@@ -347,21 +405,41 @@ export class WebDAVSource {
     return { authBackoff: state };
   }
 
-  private searchWithSession(req: HttpFetchRequest): SearchResult {
+  private searchWithSession(terms: string): SearchResult {
     const secrets = this.env.secret;
     if (!secrets || !this.search) return { deferred: true };
-    const fetch = (cookie: string) => this.request({
-      ...req, headers: { ...req.headers, Cookie: cookie },
-    }, false);
+    const search = this.search;
+    const query = encodeURIComponent(terms).replace(/%20/g, "+");
+    const url = search.origin + search.path + `?q=${query}&page=1&pageSize=${SEARCH_LIMIT}` +
+      `&sortorder=modified&sorttype=desc&scope=${encodeURIComponent(SEARCH_SCOPE)}`;
 
+    const fetch = (cookie: string): SearchResult => {
+      if (this.deadline - this.env.now() < 100) return { deferred: true };
+      const response = this.request({ url, headers: { Accept: "application/json", Cookie: cookie } }, false);
+      let rows: SearchRow[] | undefined;
+      let resultCount: number | undefined;
+      if (response?.status === 200) {
+        try {
+          const parsed = JSON.parse(response.body)?.r;
+          if (Array.isArray(parsed)) {
+            resultCount = parsed.length;
+            rows = parsed.filter((row): row is SearchRow => row && typeof row.n === "string");
+          }
+        } catch { /* An invalid response is a search failure. */ }
+      }
+      this.env.log("info", `Scene-FTP search "${terms}": ${httpStatus(response?.status)}, results ${resultCount ?? "unavailable"}. ${url.slice(url.indexOf("?"))}`);
+      return { response, rows, resultCount };
+    };
+
+    let attempt: SignInStatus | undefined;
     try {
       const cached = this.readSession();
       if (cached) {
-        const response = fetch(cached.cookie);
-        if (response?.status !== 401) return { response };
+        const result = fetch(cached.cookie);
+        if (result.response?.status !== 401) return result;
         // Another resolve may already have replaced the expired session.
         const current = this.readSession();
-        if (current && current.cookie !== cached.cookie) return { response: fetch(current.cookie) };
+        if (current && current.cookie !== cached.cookie) return fetch(current.cookie);
         if (current) secrets.set(SESSION_SECRET, "", 0);
       }
 
@@ -372,72 +450,99 @@ export class WebDAVSource {
 
       const password = secrets.get("webdavPassword");
       if (!password) return this.signInFailure();
+      attempt = { cookiePresent: false, confirmed: false };
       const login = this.request({
-        url: this.search.origin + "/api/auth/login",
+        url: search.origin + "/api/auth/login",
         method: "POST",
-        headers: { "Content-Type": "application/json", Accept: "application/json", Origin: this.search.origin },
+        headers: { "Content-Type": "application/json", Accept: "application/json", Origin: search.origin },
         body: JSON.stringify({ username: this.username, password }),
       }, false);
+      attempt.loginStatus = login?.status;
+      attempt.cookiePresent = Object.entries(login?.headers ?? {}).some(([name, value]) =>
+        name.toLowerCase() === "set-cookie" && Boolean(value));
       if (!login || login.status < 200 || login.status >= 300) return this.signInFailure(login?.status);
-      if (JSON.parse(login.body)?.success !== true) return this.signInFailure();
+      if (JSON.parse(login.body)?.success !== true) return this.signInFailure(login.status);
       const session = sessionCookies(login.headers, this.env.now());
-      if (!session) return this.signInFailure();
+      if (!session) return this.signInFailure(login.status);
 
       if (this.deadline - this.env.now() < 100) return { deferred: true };
       const confirmed = this.request({
-        url: this.search.origin + "/api/auth/session",
+        url: search.origin + "/api/auth/session",
         headers: { Accept: "application/json", Cookie: session.cookie },
       }, false);
+      attempt.sessionStatus = confirmed?.status;
       if (!confirmed || confirmed.status !== 200) return this.signInFailure(confirmed?.status);
-      if (JSON.parse(confirmed.body)?.authenticated !== true) return this.signInFailure();
+      if (JSON.parse(confirmed.body)?.authenticated !== true) return this.signInFailure(confirmed.status);
+      attempt.confirmed = true;
 
-      const response = fetch(session.cookie);
-      if (response?.status === 401) return this.signInFailure(401);
+      const result = fetch(session.cookie);
+      if (result.response?.status === 401) return this.signInFailure(401);
       secrets.set(SESSION_SECRET, JSON.stringify({ scope: this.scope, cookie: session.cookie }), session.ttlSec);
       if (this.cache.getStale(this.authBackoffKey)) this.cache.delete(this.authBackoffKey);
-      return { response, deferred: !response && this.deadline - this.env.now() < 100 };
+      return result;
     } catch {
       // Auth replies, request faults and session storage can contain private data.
-      return this.signInFailure();
+      return this.signInFailure(attempt?.sessionStatus ?? attempt?.loginStatus);
+    } finally {
+      if (attempt) {
+        this.env.log("info", `Scene-FTP sign-in: login ${httpStatus(attempt.loginStatus)}, session ${httpStatus(attempt.sessionStatus)}, cookie ${attempt.cookiePresent ? "present" : "absent"}.`);
+        this.cache.set(this.signInStatusKey, attempt, 7 * 86_400_000);
+      }
     }
+  }
+
+  testSearch(input: string, budgetMs?: number) {
+    const terms = indexerQueryText(input.slice(0, 160)).toLowerCase();
+    if (!terms || !this.start(budgetMs, true)) {
+      const detail = terms ? "Check that Scene-FTP is enabled and its sign-in is saved."
+        : "Enter an artist and album to test Scene-FTP search.";
+      return { ok: false, detail, message: detail };
+    }
+    // The owner action runs a single uncached search using the same session policy.
+    const result = this.searchWithSession(terms);
+    const names = (result.rows ?? []).slice(0, 5).map((row) => row.n.split("/").filter(Boolean).pop()?.slice(0, 75) ?? "");
+    const status = result.response?.status ?? result.authBackoff?.status;
+    const detail = result.authBackoff ? signInReason(status)
+      : result.deferred ? "Scene-FTP search could not start. Try again shortly."
+        : `Scene-FTP search: ${httpStatus(status)}, ${result.resultCount ?? "unknown"} results.`;
+    return {
+      ok: result.rows !== undefined,
+      detail: [detail, ...names].join("\n"),
+      message: detail,
+      status,
+      resultCount: result.resultCount,
+      names,
+      signIn: this.lastSignIn(),
+    };
   }
 
   folders(album: CanonicalAlbum): Folder[] {
     if (!this.search || !this.share) return [];
-    const key = this.scope + ":search:v3:" + album.id;
+    const terms = albumSearchTerms(album);
+    if (!terms) return [];
+    const key = this.scope + ":search:v4:" + md5(terms);
+    const noMatch = () => {
+      this.searchSkipReason = `Scene-FTP search found no match for ${terms}`;
+      this.searchRetryAt = this.env.now() + EMPTY_SEARCH_TTL_MS;
+    };
     const cached = this.cache.get<Folder[]>(key);
-    if (cached) return cached;
+    if (cached) {
+      if (!cached.length) noMatch();
+      return cached;
+    }
 
     const backoff = this.cache.getStale<FeedBackoff>(this.feedBackoffKey);
     if (backoff && backoff.retryAt > this.env.now()) {
       this.feedLookupBackoff = backoff;
       return [];
     }
-    const artist = indexerQueryText(album.artistName).toLowerCase();
-    const title = indexerQueryText(coreReleaseTitle(album.title).replace(/\(\d{4} mix\)\s*$/i, "")).toLowerCase();
-    const artistWords = new Set(artist.split(" "));
-    const terms = [...new Set([
-      ...artistWords,
-      ...title.split(" ").filter((word) => !/^(?:a|an|at|of|the)$/.test(word)),
-    ])].filter(Boolean).join(" ") || album.title.trim();
-    if (!terms || this.deadline - this.env.now() < 100) return [];
-    const query = encodeURIComponent(terms).replace(/%20/g, "+");
-    const { response, deferred, authBackoff } = this.searchWithSession({
-      url: this.search.origin + this.search.path + `?q=${query}&page=1&pageSize=${SEARCH_LIMIT}` +
-        `&sortorder=modified&sorttype=desc&scope=${encodeURIComponent(SEARCH_SCOPE)}`,
-      headers: { Accept: "application/json" },
-    });
+    const { response, deferred, authBackoff, rows, resultCount } = this.searchWithSession(terms);
     if (authBackoff || deferred) {
       this.feedLookupBackoff = authBackoff ?? { stage: 0, retryAt: this.env.now() + LOGIN_INTERVAL_MS };
+      if (authBackoff) this.searchSkipReason = signInReason(authBackoff.status);
       return [];
     }
-    let rows: unknown;
-    if (response?.status === 200) {
-      try {
-        rows = JSON.parse(response.body)?.r;
-      } catch { /* The search endpoint did not return usable JSON. */ }
-    }
-    if (!Array.isArray(rows)) {
+    if (!rows) {
       const status = response?.status === 200 ? undefined : response?.status;
       const stage = backoff
         ? Math.min(backoff.stage + 1, FEED_BACKOFF_MS.length - 1)
@@ -452,7 +557,6 @@ export class WebDAVSource {
 
     const folders = new Map<string, Folder>();
     for (const row of rows.slice(0, SEARCH_LIMIT)) {
-      if (!row || typeof row.n !== "string") continue;
       const path = row.t === "d" ? row.n : row.n.slice(0, row.n.lastIndexOf("/"));
       // Search returns decoded web UI paths, including literal plus signs.
       if (!path.startsWith(SEARCH_SCOPE + "/")) continue;
@@ -461,7 +565,10 @@ export class WebDAVSource {
       if (title) folders.set(wire, { path: wire, title });
     }
     const result = [...folders.values()];
-    this.cache.set(key, result, SEARCH_TTL_MS);
+    if (!result.length) noMatch();
+    if (result.length || resultCount === 0) {
+      this.cache.set(key, result, result.length ? SEARCH_TTL_MS : EMPTY_SEARCH_TTL_MS);
+    }
     return result;
   }
 

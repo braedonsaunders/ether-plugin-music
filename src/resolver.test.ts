@@ -131,7 +131,7 @@ test("Scene-FTP retries once, backs off progressively, and keeps cached folders"
   env.now = () => now;
   env.secret = { get: () => String(now), set: () => {} };
   const album = sampleDiscoveryAlbum();
-  const cachedAlbum = { ...album, id: "al-1" };
+  const cachedAlbum = { ...album, id: "al-1", title: "Different album" };
   const cache = new KVCache(env);
   let requests = 0;
   let status = 200;
@@ -181,7 +181,7 @@ test("Scene-FTP retries once, backs off progressively, and keeps cached folders"
   assert.equal(recovered.folders(album).length, 1);
   assert.equal(recovered.feedStatus(), undefined);
   status = 503;
-  assert.equal(recovered.folders({ ...album, id: "al-2" }).length, 0);
+  assert.equal(recovered.folders({ ...album, id: "al-2", title: "Another album" }).length, 0);
   assert.equal(recovered.feedLookupBackoff?.retryAt, now + 1_000);
 });
 
@@ -321,7 +321,7 @@ test("Scene-FTP reuses confirmed sessions and backs off failed sign-ins", () => 
   const lookup = (id: number) => {
     const source = new WebDAVSource(env, new KVCache(env), settings);
     assert.ok(source.start());
-    source.folders({ ...album, id: `al-${id}` });
+    source.folders({ ...album, id: `al-${id}`, title: `Fixture volume ${id}` });
     return source.feedStatus();
   };
 
@@ -333,6 +333,7 @@ test("Scene-FTP reuses confirmed sessions and backs off failed sign-ins", () => 
   rejectCookie = true;
   assert.equal(lookup(3), undefined);
   assert.deepEqual([logins, confirmations, searches], [2, 2, 4]);
+  assert.equal([...kvMap.keys()].filter((key) => key.includes(":search:v4:")).length, 3);
   now += 31_000;
   rejectCookie = true;
   rejectLogin = true;
@@ -369,6 +370,62 @@ test("Scene-FTP only lists a guessed release folder after a successful exact HEA
   assert.deepEqual(source.files(normal, true), []);
   assert.equal(source.files(duplicate, true).length, 1);
   assert.deepEqual(calls, ["HEAD", "HEAD", "PROPFIND"]);
+});
+
+test("Scene-FTP search diagnoses an empty result, expires it in two minutes, and tests a saved query", () => {
+  const settings = { webdavUsername: "fixture", playbackSources: ["webdav"] };
+  const { env, kvMap } = makeFakeHost({ settings });
+  let now = env.now();
+  env.now = () => now;
+  const sample = sampleDiscoveryAlbum();
+  const album = { ...sample, artistName: "Pink Floyd", title: "Pink Floyd (Live at Pompeii - MCMLXXII - 2025 Mix)" };
+  const cache = new KVCache(env);
+  cache.set(`album_v2:${album.id}`, album, 3_600_000);
+  kvMap.set("scene-ftp:index:v3:LOSSLESS:snapshot", "fixture");
+  kvMap.set("scene-ftp:index:v3:MP3:attempt", "fixture");
+  kvMap.set("scene-ftp:other-setting", "keep");
+  const logs: string[] = [];
+  env.log = (...args) => { logs.push(args.map(String).join(" ")); };
+  const searches: string[] = [];
+  env.http.fetch = (request) => {
+    const url = new URL(request.url);
+    assert.equal(url.pathname, "/api/search");
+    const query = url.searchParams.get("q") ?? "";
+    searches.push(query);
+    const results = query === "fixture words" ? Array.from({ length: 6 }, (_, i) => ({
+      n: `/media/MUSIC/MP3/Fixture-${i + 1}`, t: "d",
+    })) : [];
+    return { status: 200, body: JSON.stringify({ r: results }) };
+  };
+  withFakeSceneLogin(env);
+  const handle = createHandler(env);
+  const resolve = () => handle({
+    method: "POST", path: "/ether/v1/kinds/music/resolve", body: { item: trackItemFor(album, 0) },
+  }).body as { reason?: string };
+
+  assert.equal(resolve().reason, "Scene-FTP search found no match for pink floyd pompeii");
+  assert.equal(kvMap.has("scene-ftp:index:v3:LOSSLESS:snapshot"), false);
+  assert.equal(kvMap.has("scene-ftp:index:v3:MP3:attempt"), false);
+  assert.equal(kvMap.get("scene-ftp:other-setting"), "keep");
+  now += 119_000;
+  resolve();
+  assert.deepEqual(searches, ["pink floyd pompeii"]);
+  now += 1_001;
+  resolve();
+  assert.deepEqual(searches, ["pink floyd pompeii", "pink floyd pompeii"]);
+  assert.ok(logs.some((line) => line.includes('search "pink floyd pompeii": HTTP 200, results 0')));
+  assert.ok(logs.some((line) => line.includes("login HTTP 200, session HTTP 200, cookie present")));
+  assert.ok(logs.every((line) => !line.includes("mock_session")));
+
+  const action = handle({
+    method: "POST", path: "/ether/v1/setup/test-scene-ftp-search",
+    body: { fields: { sceneFtpSearchQuery: "Fixture Words" } },
+  }).body as { ok: boolean; status: number; resultCount: number; names: string[]; detail: string };
+  assert.equal(action.ok, true);
+  assert.equal(action.status, 200);
+  assert.equal(action.resultCount, 6);
+  assert.deepEqual(action.names, ["Fixture-1", "Fixture-2", "Fixture-3", "Fixture-4", "Fixture-5"]);
+  assert.match(action.detail, /HTTP 200, 6 results/);
 });
 
 function trackItemFor(album: CanonicalAlbum, trackIdx: number): KindItem {

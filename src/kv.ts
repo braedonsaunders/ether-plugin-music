@@ -176,6 +176,7 @@ interface CacheEnvelope<T> {
 }
 
 const LEGACY_BLOAT_PREFIXES = [
+  "scene-ftp:index:",
   "album_meta:",
   "alb_rel:",
   "alb_rel_v2:",
@@ -291,6 +292,18 @@ export class KVCache {
     } catch (err) {
       rethrowHostFault(err);
       // ignore
+    }
+  }
+
+  purgeLegacySceneIndex(): void {
+    const marker = "scene-ftp:legacy-index-removed";
+    if (this.get<boolean>(marker)) return;
+    const prefix = "scene-ftp:index:";
+    const keys = this.env.kv.list(prefix).filter((key) => key.startsWith(prefix));
+    for (const key of keys) this.delete(key);
+    if (!this.env.kv.list(prefix).some((key) => key.startsWith(prefix))) {
+      this.set(marker, true, 30 * DAY_MS);
+      if (keys.length) this.env.log("info", "Scene-FTP removed its obsolete folder index.");
     }
   }
 
