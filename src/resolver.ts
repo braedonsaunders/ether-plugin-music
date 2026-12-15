@@ -220,7 +220,8 @@ export function searchIncomplete(res: ReturnType<HostEnv["sources"]["resolve"]> 
  * skipped (a Usenet-only search skips torrent indexers) is an ordinary answer.
  */
 export function searchRefused(res: ReturnType<HostEnv["sources"]["resolve"]> | null | undefined): boolean {
-  const indexers = res?.indexers ?? [];
+  if (!res || res.done === false || (Array.isArray(res.pending) && res.pending.length > 0)) return false;
+  const indexers = res.indexers ?? [];
   return (
     indexers.length > 0 &&
     indexers.every((s) => s.status === "skipped") &&
@@ -1934,6 +1935,8 @@ export class AlbumResolver {
       this.settings.newznabCategories,
       searchBudget,
       true,
+      undefined,
+      false,
     );
     return matchFolders(
       webdav.foldersFromReleaseNames(candidates.flatMap((candidate) => candidate.title ? [candidate.title] : [])),
@@ -2167,6 +2170,7 @@ export class AlbumResolver {
    * Completes album resolution in one pass when invoked as a job.
    */
   runAlbumResolveJob(req: KindResolveRequest): { done: boolean; albumId?: string; verifiedCount: number } {
+    this.searchRefusedInCall = false;
     const item = req.item;
     if (
       !item ||
@@ -2220,13 +2224,15 @@ export class AlbumResolver {
     category: string,
     timeoutMs: number,
     interactive: boolean,
-    prioritize?: (cands: SourceCandidate[]) => SourceCandidate[]
+    prioritize?: (cands: SourceCandidate[]) => SourceCandidate[],
+    trackRefusal = true
   ): {
     candidates: SourceCandidate[];
     rawCount: number;
     errored: boolean;
     deferredInFlight: boolean;
     incomplete: boolean;
+    refused?: boolean;
   } {
     const memoKey = searchMemoKey(entityId, query) + (interactive ? "" : ":job");
     const memo = this.cache.get<SearchQueryMemo>(memoKey, { fresh: true });
@@ -2272,11 +2278,12 @@ export class AlbumResolver {
       });
       const list = Array.isArray(res?.candidates) ? res.candidates : [];
       const incomplete = searchIncomplete(res);
-      if (list.length === 0 && searchRefused(res)) this.searchRefusedInCall = true;
+      const refused = list.length === 0 && searchRefused(res);
+      if (trackRefusal && refused) this.searchRefusedInCall = true;
       if (res?.indexers?.some((s) => s.status === "skipped") || ((!interactive || incomplete) && list.length === 0)) {
         // A completed host call with skipped or missing answers must not hold up the next Play.
         this.cache.delete(memoKey);
-        return { candidates: list, rawCount: list.length, errored: false, deferredInFlight: false, incomplete: true };
+        return { candidates: list, rawCount: list.length, errored: false, deferredInFlight: false, incomplete: true, refused };
       }
       const ordered = prioritize ? prioritize(list) : list;
       const compacted = ordered.slice(0, SEARCH_MEMO_MAX_CANDIDATES).map(compactCandidateForMemo);
@@ -2751,7 +2758,7 @@ export class AlbumResolver {
         }
       }
       if (hasWellMatched) break;
-      if (res.errored) break;
+      if (res.errored || res.refused) break;
     }
 
     if (rawCandidates.length === 0) {
@@ -3388,7 +3395,7 @@ export class AlbumResolver {
         }
       }
       if (hasWellMatched) break;
-      if (res.errored) break;
+      if (res.errored || res.refused) break;
     }
 
     if (rawCandidates.length === 0) {

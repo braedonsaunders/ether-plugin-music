@@ -40,6 +40,7 @@ import {
   preScoreAlbumCandidate,
   preScoreConcertCandidate,
   searchIncomplete,
+  searchRefused,
   searchMemoKey,
 } from "./resolver.ts";
 import { buildConcertItem, getCuratedConcertById } from "./concerts.ts";
@@ -4234,4 +4235,115 @@ test("partial folder: verifying a partial plugin folder does not short-circuit p
   // Track 2 (absent from partial folder): served cleanly from the full Usenet release without missing-track fallback.
   const t2 = resolver.resolve({ item: trackItemFor(album, 1) });
   assert.equal(t2.sources[0]?.release?.candidate?.nzbUrl, fullUsenet.nzbUrl);
+});
+
+test("refused: an early-returning search with pending indexers is not treated as refused", () => {
+  assert.equal(
+    searchRefused({
+      candidates: [],
+      done: false,
+      pending: ["nzb1"],
+      indexers: [{ indexerId: "tor1", status: "skipped", ms: 0 }],
+    }),
+    false
+  );
+  const album = sampleDiscoveryAlbum();
+  const onResolve = (q: SourceQuery) => {
+    if (q.kind === "indexer_search") {
+      return {
+        candidates: [],
+        done: false,
+        pending: ["nzb1"],
+        indexers: [{ indexerId: "tor1", status: "skipped", ms: 0 }],
+      };
+    }
+    return { candidates: [] };
+  };
+  const host = makeFakeHost({ onResolve });
+  const resolver = resolverFor(album, onResolve, host);
+  const res = resolver.resolveHttp({ item: trackItemFor(album, 0) });
+  assert.equal(res.status, 200);
+  assert.equal(res.body.pending, true);
+});
+
+test("refused: stops after the first refused query variant instead of firing remaining variants", () => {
+  const album: CanonicalAlbum = {
+    ...sampleDiscoveryAlbum(),
+    artistName: "AC/DC",
+    title: "Discovery: Collector's Edition",
+  };
+  const onResolve = (q: SourceQuery) => {
+    if (q.kind === "indexer_search") {
+      return {
+        candidates: [],
+        indexers: [{ indexerId: "nzb1", status: "skipped", ms: 0 }],
+      };
+    }
+    return { candidates: [] };
+  };
+  const host = makeFakeHost({ onResolve });
+  const resolver = resolverFor(album, onResolve, host);
+  const res = resolver.resolveHttp({ item: trackItemFor(album, 0) });
+  assert.equal(res.status, 404);
+  assert.equal(res.body.pending, true);
+  assert.equal(host.calls.filter((c) => c.kind === "indexer_search").length, 1);
+});
+
+test("refused: a refused Scene-FTP backoff helper search does not turn a cached negative album into 404 pending", () => {
+  const album = sampleDiscoveryAlbum();
+  const onResolve = (q: SourceQuery) => {
+    if (q.kind === "indexer_search") {
+      return {
+        candidates: [],
+        indexers: [{ indexerId: "nzb1", status: "skipped", ms: 0 }],
+      };
+    }
+    return { candidates: [] };
+  };
+  const host = makeFakeHost({ onResolve });
+  const cache = new KVCache(host.env);
+  cache.set(`album_v2:${album.id}`, album, 60_000);
+  const now = host.env.now();
+  cache.set(
+    albumCacheKey(album.id),
+    { albumId: album.id, resolvedAt: now, expiresAt: now + 60_000, releases: [], negative: true, completedSearch: true },
+    60_000
+  );
+  const settings = {
+    qualityPreference: "flac_preferred" as const,
+    newznabCategories: "3000,3010,3040",
+    videoQualityPreference: "uhd_preferred" as const,
+    concertNewznabCategories: "2000,2040,2045,3020,5000",
+    curatedSize: "standard" as const,
+    enrichMusicBrainz: false,
+    playbackSources: ["webdav", "releases"] as Array<"webdav" | "releases">,
+  };
+  const catalog = new MusicCatalog(host.env, cache, new DeezerClient(host.env, cache), new MusicBrainzClient(host.env, cache), settings);
+  const fakeWebdav = {
+    start: () => true,
+    feedLookupBackoff: { stage: 0, retryAt: now + 30_000 },
+    missingFolderUntil: undefined,
+    searchRetryAt: undefined,
+    searchSkipReason: undefined,
+    chosenFolder: undefined,
+    credentialMs: 0,
+    sessionMs: 0,
+    searchMs: 0,
+    searchProcessingMs: 0,
+    folderListingMs: 0,
+    folderListingRequests: 0,
+    listingProcessingMs: 0,
+    cachedAlbumFolders: () => [],
+    cachedTrackSources: () => [],
+    folders: () => [],
+    legacyFolders: () => [],
+    searchBudgetMs: () => 800,
+    foldersFromReleaseNames: () => [],
+    isLosslessFolder: () => true,
+  } as unknown as WebDAVSource;
+  const resolver = new AlbumResolver(host.env, cache, catalog, settings, undefined, fakeWebdav);
+  const res = resolver.resolveHttp({ item: trackItemFor(album, 0) });
+  assert.equal(res.status, 200);
+  assert.notEqual(res.body.pending, true);
+  assert.deepEqual(res.body.sources, []);
 });
