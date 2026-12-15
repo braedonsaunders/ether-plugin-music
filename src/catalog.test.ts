@@ -9,7 +9,9 @@ import {
   BACKFILL_TRIED_KEY,
   MAX_BACKFILL_QUEUE,
   MAX_BACKFILL_TRIED,
+  isValidGtin,
   MusicCatalog,
+  parseMusicLookup,
   parseMusicReference,
   type StubBackfillEntry,
 } from "./catalog.ts";
@@ -155,7 +157,42 @@ function makeMockCatalogHost(): {
       };
     }
     if (req.url.includes("/search/track")) {
+      if (req.url.includes(encodeURIComponent('track:"Aerodynamic"'))) {
+        return { status: 200, body: JSON.stringify({ data: [
+          { id: 777, title: "Aerodynamic (Live)", artist: { id: 27, name: "Daft Punk" }, album: { id: 1, title: "Alive" } },
+          { id: 3135554, title: "Aerodynamic", artist: { id: 27, name: "Daft Punk" }, album: { id: 302127, title: "Discovery" } },
+        ] }) };
+      }
+      if (req.url.includes(encodeURIComponent('track:"One More Time"'))) {
+        // Deezer can name the artist in the requester's script.
+        return { status: 200, body: JSON.stringify({ data: [
+          { id: 3135553, title: "One More Time", artist: { id: 27, name: "\u062f\u0627\u0641\u062a \u0628\u0627\u0646\u0643" }, album: { id: 302127, title: "Discovery" } },
+        ] }) };
+      }
       return { status: 200, body: JSON.stringify({ data: [] }) };
+    }
+    if (req.url.endsWith("/track/3135553")) {
+      return { status: 200, body: JSON.stringify({ id: 3135553, title: "One More Time", duration: 320, track_position: 1, artist: { id: 27, name: "Daft Punk" }, album: { id: 302127, title: "Discovery", cover_xl: "https://cdn.test/disc-xl.jpg" } }) };
+    }
+    if (req.url.endsWith("/track/isrc:GBDUW0000059")) {
+      return { status: 200, body: JSON.stringify({ id: 3135554, title: "Aerodynamic", duration: 212, track_position: 2, artist: { id: 27, name: "Daft Punk" }, album: { id: 302127, title: "Discovery", cover_xl: "https://cdn.test/disc-xl.jpg" } }) };
+    }
+    if (req.url.includes("/album/upc:")) {
+      return req.url.endsWith("/album/upc:724384960650")
+        ? { status: 200, body: JSON.stringify({ id: 302127, title: "Discovery", upc: "724384960650" }) }
+        : { status: 200, body: JSON.stringify({ error: { type: "DataException", message: "no data", code: 800 } }) };
+    }
+    if (req.url.includes("musicbrainz.org/ws/2/release/8d28a4da-8077-4cae-a0a1-2d16c4923775")) {
+      return { status: 200, body: JSON.stringify({ title: "Discovery", barcode: "724384960650", "artist-credit": [{ name: "Daft Punk", joinphrase: "" }] }) };
+    }
+    if (req.url.includes("musicbrainz.org/ws/2/release-group/48117b90-a16e-34ca-a514-19c702df1158?")) {
+      return { status: 200, body: JSON.stringify({ title: "Discovery", "artist-credit": [{ name: "Daft Punk", joinphrase: "" }] }) };
+    }
+    if (req.url.includes("musicbrainz.org/ws/2/artist/056e4f3e-d505-4dad-8ec1-d04f521cbb56")) {
+      return { status: 200, body: JSON.stringify({ name: "Daft Punk" }) };
+    }
+    if (req.url.includes("musicbrainz.org/ws/2/recording/11111111-2222-3333-4444-555555555555")) {
+      return { status: 200, body: JSON.stringify({ title: "Aerodynamic", isrcs: ["GBDUW0000059"], "artist-credit": [{ name: "Daft Punk", joinphrase: "" }] }) };
     }
     if (req.url.includes("musicbrainz.org/ws/2/release-group")) {
       return {
@@ -651,7 +688,42 @@ test("stub backfill: search records stub artists/albums in bounded KV queue and 
       return { status: 200, body: JSON.stringify({ id: 901, name: "Hydrated Artist", nb_fan: 500_000, nb_album: 5 }) };
     }
     if (req.url.includes("/search/track")) {
+      if (req.url.includes(encodeURIComponent('track:"Aerodynamic"'))) {
+        return { status: 200, body: JSON.stringify({ data: [
+          { id: 777, title: "Aerodynamic (Live)", artist: { id: 27, name: "Daft Punk" }, album: { id: 1, title: "Alive" } },
+          { id: 3135554, title: "Aerodynamic", artist: { id: 27, name: "Daft Punk" }, album: { id: 302127, title: "Discovery" } },
+        ] }) };
+      }
+      if (req.url.includes(encodeURIComponent('track:"One More Time"'))) {
+        // Deezer can name the artist in the requester's script.
+        return { status: 200, body: JSON.stringify({ data: [
+          { id: 3135553, title: "One More Time", artist: { id: 27, name: "\u062f\u0627\u0641\u062a \u0628\u0627\u0646\u0643" }, album: { id: 302127, title: "Discovery" } },
+        ] }) };
+      }
       return { status: 200, body: JSON.stringify({ data: [] }) };
+    }
+    if (req.url.endsWith("/track/3135553")) {
+      return { status: 200, body: JSON.stringify({ id: 3135553, title: "One More Time", duration: 320, track_position: 1, artist: { id: 27, name: "Daft Punk" }, album: { id: 302127, title: "Discovery", cover_xl: "https://cdn.test/disc-xl.jpg" } }) };
+    }
+    if (req.url.endsWith("/track/isrc:GBDUW0000059")) {
+      return { status: 200, body: JSON.stringify({ id: 3135554, title: "Aerodynamic", duration: 212, track_position: 2, artist: { id: 27, name: "Daft Punk" }, album: { id: 302127, title: "Discovery", cover_xl: "https://cdn.test/disc-xl.jpg" } }) };
+    }
+    if (req.url.includes("/album/upc:")) {
+      return req.url.endsWith("/album/upc:724384960650")
+        ? { status: 200, body: JSON.stringify({ id: 302127, title: "Discovery", upc: "724384960650" }) }
+        : { status: 200, body: JSON.stringify({ error: { type: "DataException", message: "no data", code: 800 } }) };
+    }
+    if (req.url.includes("musicbrainz.org/ws/2/release/8d28a4da-8077-4cae-a0a1-2d16c4923775")) {
+      return { status: 200, body: JSON.stringify({ title: "Discovery", barcode: "724384960650", "artist-credit": [{ name: "Daft Punk", joinphrase: "" }] }) };
+    }
+    if (req.url.includes("musicbrainz.org/ws/2/release-group/48117b90-a16e-34ca-a514-19c702df1158?")) {
+      return { status: 200, body: JSON.stringify({ title: "Discovery", "artist-credit": [{ name: "Daft Punk", joinphrase: "" }] }) };
+    }
+    if (req.url.includes("musicbrainz.org/ws/2/artist/056e4f3e-d505-4dad-8ec1-d04f521cbb56")) {
+      return { status: 200, body: JSON.stringify({ name: "Daft Punk" }) };
+    }
+    if (req.url.includes("musicbrainz.org/ws/2/recording/11111111-2222-3333-4444-555555555555")) {
+      return { status: 200, body: JSON.stringify({ title: "Aerodynamic", isrcs: ["GBDUW0000059"], "artist-credit": [{ name: "Daft Punk", joinphrase: "" }] }) };
     }
     if (req.url.includes("/artist/902/albums")) {
       return {
@@ -1349,4 +1421,95 @@ test("items/{id} answers never-synced tracks and playlists live from Deezer", ()
   assert.equal((pl.body as KindItem).level, "playlist");
   const missing = handle({ method: "GET", path: "/ether/v1/kinds/music/items/tr-999999" });
   assert.equal(missing.status, 404);
+});
+
+test("lookups: ISRCs, barcodes, MusicBrainz links and links that carry names", () => {
+  assert.deepEqual(parseMusicLookup("GBDUW0000059"), { by: "isrc", code: "GBDUW0000059", isLink: false });
+  assert.deepEqual(parseMusicLookup("isrc: gb-duw-00-00059"), { by: "isrc", code: "GBDUW0000059", isLink: false });
+  assert.equal(parseMusicLookup("GBDUW00000XX"), null);
+  assert.equal(isValidGtin("724384960650"), true);
+  assert.equal(isValidGtin("0724384960650"), true);
+  assert.equal(isValidGtin("724384960651"), false);
+  assert.deepEqual(parseMusicLookup("724384960650"), { by: "upc", code: "724384960650", isLink: false });
+  assert.equal(parseMusicLookup("724384960651"), null, "a bad check digit stays free text");
+  assert.deepEqual(parseMusicLookup("upc: 724384960651"), { by: "upc", code: "724384960651", isLink: false }, "an explicit prefix is trusted");
+  assert.deepEqual(parseMusicLookup("https://musicbrainz.org/release-group/48117b90-a16e-34ca-a514-19c702df1158"), {
+    by: "mbid", entity: "release-group", mbid: "48117b90-a16e-34ca-a514-19c702df1158", isLink: true,
+  });
+  assert.deepEqual(parseMusicLookup("musicbrainz.org/artist/056e4f3e-d505-4dad-8ec1-d04f521cbb56/releases"), {
+    by: "mbid", entity: "artist", mbid: "056e4f3e-d505-4dad-8ec1-d04f521cbb56", isLink: true,
+  });
+  assert.equal(parseMusicLookup("https://musicbrainz.org/work/056e4f3e-d505-4dad-8ec1-d04f521cbb56"), null);
+  assert.deepEqual(parseMusicLookup("https://www.last.fm/music/Daft+Punk/Discovery"), { by: "names", artist: "Daft Punk", album: "Discovery", isLink: true });
+  assert.deepEqual(parseMusicLookup("https://www.last.fm/music/Daft+Punk/_/Aerodynamic"), { by: "names", artist: "Daft Punk", track: "Aerodynamic", isLink: true });
+  assert.deepEqual(parseMusicLookup("https://www.last.fm/music/AC%2FDC/+wiki"), { by: "names", artist: "AC/DC", isLink: true });
+  assert.deepEqual(parseMusicLookup("https://music.apple.com/us/album/discovery/697194953"), { by: "text", text: "discovery", isLink: true });
+  assert.deepEqual(parseMusicLookup("https://daftpunk.bandcamp.com/album/random-access-memories"), { by: "text", text: "random access memories", isLink: true });
+  assert.deepEqual(parseMusicLookup("https://www.discogs.com/artist/1289-Daft-Punk"), { by: "names", artist: "Daft Punk", isLink: true });
+  assert.deepEqual(parseMusicLookup("https://www.discogs.com/master/2378-Daft-Punk-Discovery"), { by: "text", text: "Daft Punk Discovery", isLink: true });
+  assert.equal(parseMusicLookup("https://open.spotify.com/track/2VEZx7NWsZ1D0eJ4uv5Fym"), null, "Spotify ids are opaque");
+  assert.equal(parseMusicLookup("daft punk discovery"), null);
+  assert.equal(parseMusicLookup("2001"), null);
+});
+
+function searchIds(handle: ReturnType<typeof createHandler>, query: string): string[] {
+  const res = handle({ method: "POST", path: "/ether/v1/kinds/music/search", body: { query } });
+  assert.equal(res.status, 200);
+  return (res.body as { items: KindItem[] }).items.map((i) => i.id);
+}
+
+test("an ISRC answers with its track, parents first", () => {
+  const { env, httpCalls } = makeMockCatalogHost();
+  const handle = createHandler(env);
+  assert.deepEqual(searchIds(handle, "GBDUW0000059"), ["ar-27", "al-302127", "tr-3135554", "tr-3135553"]);
+  assert.ok(!httpCalls.some((u) => u.includes("/search/")), "no free-text search");
+});
+
+test("a UPC or EAN answers with its album; an unknown barcode falls back to text search", () => {
+  const { env, httpCalls } = makeMockCatalogHost();
+  const handle = createHandler(env);
+  assert.deepEqual(searchIds(handle, "0724384960650"), ["ar-27", "al-302127", "tr-3135553", "tr-3135554"]);
+  assert.ok(httpCalls.some((u) => u.endsWith("/album/upc:724384960650")), "tries the 12-digit UPC-A");
+  const before = httpCalls.length;
+  searchIds(handle, "036000291452");
+  assert.ok(httpCalls.slice(before).some((u) => u.includes("/search/artist")));
+});
+
+test("MusicBrainz links resolve through their barcode, ISRC or exact names", () => {
+  const { env, httpCalls, advanceTime } = makeMockCatalogHost();
+  const handle = createHandler(env);
+  assert.deepEqual(
+    searchIds(handle, "https://musicbrainz.org/release/8d28a4da-8077-4cae-a0a1-2d16c4923775"),
+    ["ar-27", "al-302127", "tr-3135553", "tr-3135554"],
+  );
+  advanceTime(1200);
+  assert.deepEqual(
+    searchIds(handle, "https://musicbrainz.org/recording/11111111-2222-3333-4444-555555555555").slice(0, 3),
+    ["ar-27", "al-302127", "tr-3135554"],
+  );
+  advanceTime(1200);
+  const rg = searchIds(handle, "https://musicbrainz.org/release-group/48117b90-a16e-34ca-a514-19c702df1158");
+  assert.deepEqual(rg.slice(0, 2), ["ar-27", "al-302127"]);
+  assert.ok(httpCalls.some((u) => u.includes(encodeURIComponent('artist:"Daft Punk" album:"Discovery"'))));
+  advanceTime(1200);
+  assert.deepEqual(searchIds(handle, "https://musicbrainz.org/artist/056e4f3e-d505-4dad-8ec1-d04f521cbb56"), ["ar-27"]);
+  // A second search for the same id reads the cache, not MusicBrainz.
+  const mbCalls = httpCalls.filter((u) => u.includes("musicbrainz.org/ws/2/artist/")).length;
+  searchIds(handle, "https://musicbrainz.org/artist/056e4f3e-d505-4dad-8ec1-d04f521cbb56");
+  assert.equal(httpCalls.filter((u) => u.includes("musicbrainz.org/ws/2/artist/")).length, mbCalls);
+});
+
+test("a Last.fm track link finds the exact track, not a live version", () => {
+  const { env } = makeMockCatalogHost();
+  const handle = createHandler(env);
+  assert.deepEqual(searchIds(handle, "https://www.last.fm/music/Daft+Punk/_/Aerodynamic").slice(0, 3), ["ar-27", "al-302127", "tr-3135554"]);
+  // Deezer's artist: filter is trusted when it names the artist in another script.
+  assert.deepEqual(searchIds(handle, "https://www.last.fm/music/Daft+Punk/_/One+More+Time").slice(0, 3), ["ar-27", "al-302127", "tr-3135553"]);
+});
+
+test("names that match nothing exactly are searched as text", () => {
+  const { env, httpCalls } = makeMockCatalogHost();
+  const handle = createHandler(env);
+  searchIds(handle, "https://www.last.fm/music/Nobody+Known/_/No+Such+Song");
+  assert.ok(httpCalls.some((u) => u.includes("/search/artist?q=Nobody%20Known%20No%20Such%20Song")));
 });
