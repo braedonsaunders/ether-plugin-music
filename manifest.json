@@ -507,7 +507,7 @@
                 "sort": "released",
                 "direction": "desc",
                 "facet": "curation",
-                "value": "New Release"
+                "value": "Recent Release"
               },
               {
                 "key": "popular-playlists",
