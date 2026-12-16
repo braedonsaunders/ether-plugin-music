@@ -946,7 +946,7 @@
           "sync": {
             "mode": "pull",
             "refresh": "6h",
-            "onOpen": true
+            "onOpen": {}
           },
           "match": {
             "thresholdDefault": 0.72
