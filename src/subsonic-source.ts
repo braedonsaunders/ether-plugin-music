@@ -14,6 +14,7 @@ interface CachedItem {
 interface MatchIndex {
   generation: string;
   tracks: Record<string, Record<string, string>>;
+  releases: Record<string, string>;
 }
 
 export const subsonicSourceID = "subsonic-source";
@@ -337,20 +338,21 @@ export class SubsonicSource {
     const summary = page.albums[state.skip];
     if (summary) {
       this.put("pending", state.generation);
-      const batchKey = `batch:${state.generation}:${state.folder}:${state.offset}:${state.skip}`;
-      let items = state.emitOffset ? this.read<KindItem[]>(batchKey) : undefined;
+      const batchKey = `batch:${state.scope}`;
+      const batchID = `${state.generation}:${state.folder}:${state.offset}:${state.skip}`;
+      const batch = this.read<{ id: string; items: KindItem[] }>(batchKey);
+      let items = batch?.id === batchID ? batch.items : undefined;
       if (!items) {
         const album = this.request("getAlbum", { id: summary.id }).album;
         if (!album || !Array.isArray(album.song)) throw new Error("subsonic_album_unavailable");
         items = this.importAlbum(state, album);
-        if (items.length > 200) this.put(batchKey, items);
+        if (items.length > 200) this.put(batchKey, { id: batchID, items });
       }
       const start = state.emitOffset ?? 0;
       const end = start + 200;
       if (end < items.length) {
         state.emitOffset = end;
       } else {
-        if (state.emitOffset) this.env.kv.delete(root + batchKey);
         state.emitOffset = undefined;
         state.skip++;
       }
@@ -365,6 +367,7 @@ export class SubsonicSource {
     } else {
       state.phase = "retire";
       this.env.kv.delete(root + pageKey);
+      this.env.kv.delete(root + `batch:${state.scope}`);
     }
     return checkpoint();
   }
@@ -386,8 +389,8 @@ export class SubsonicSource {
     const canonical = this.readExistingAlbum(item.parentId);
     const release = canonical?.releaseMbid;
     const key = albumKey(artist, album);
-    this.noteExisting(generation, key, item);
-    if (mbid(release)) this.noteExisting(generation, release!, item);
+    this.noteExisting(generation, key, item, false, mbid(release));
+    if (mbid(release)) this.noteExisting(generation, mbid(release), item, true);
   }
 
   private readExistingAlbum(id: string): { releaseMbid?: string } | undefined {
@@ -395,26 +398,40 @@ export class SubsonicSource {
     return value === null ? undefined : JSON.parse(value).v;
   }
 
-  private noteExisting(generation: string, key: string, item: KindItem): void {
+  private noteExisting(generation: string, key: string, item: KindItem, positionOnly = false, releaseID = ""): void {
     const record = this.lookup<MatchIndex>("match", key);
     const tracks = record?.generation === generation ? record.tracks : {};
+    const releases = record?.generation === generation ? record.releases ?? {} : {};
     const group = tracks[item.parentId!] ?? {};
-    const identity = trackKey(item.title, item.hints?.disc ?? item.fields?.disc, item.hints?.trackNumber ?? item.index);
+    const identity = trackKey(positionOnly ? "" : item.title,
+      item.hints?.disc ?? item.fields?.disc, item.hints?.trackNumber ?? item.index);
     group[identity] = group[identity] && group[identity] !== item.id ? "" : item.id;
     tracks[item.parentId!] = group;
-    this.store("match", key, { generation, tracks });
+    if (releaseID) releases[item.parentId!] = releaseID;
+    this.store("match", key, { generation, tracks, releases });
   }
 
   private match(state: ImportCursor, album: RemoteAlbum): Record<string, string> | undefined {
     const keys = album.song!.map(track => trackKey(track.title, track.discNumber, track.track));
     if (!keys.length || new Set(keys).size !== keys.length) return;
-    for (const key of [mbid(album.musicBrainzId), albumKey(album.artist, album.name)].filter(Boolean)) {
-      const entry = this.lookup<MatchIndex>("match", key);
-      if (entry?.generation !== state.generation) continue;
-      const matches = Object.values(entry.tracks).filter(group =>
-        Object.keys(group).length === keys.length && keys.every(track => !!group[track]));
-      if (matches.length === 1) return matches[0];
+    const releaseID = mbid(album.musicBrainzId);
+    const matchesFor = (index: string, identities: string[]) => {
+      if (new Set(identities).size !== identities.length) return;
+      const entry = this.lookup<MatchIndex>("match", index);
+      if (entry?.generation !== state.generation) return;
+      const matches = Object.entries(entry.tracks).filter(([id, group]) => {
+        const knownRelease = entry.releases?.[id];
+        return (!releaseID || !knownRelease || knownRelease === releaseID) &&
+          Object.keys(group).length === identities.length && identities.every(track => !!group[track]);
+      });
+      if (matches.length === 1) return Object.fromEntries(keys.map((key, i) => [key, matches[0][1][identities[i]]]));
+    };
+    if (releaseID && album.song!.every(track => Number(track.track) > 0)) {
+      const positions = album.song!.map(track => trackKey("", track.discNumber, track.track));
+      const matched = matchesFor(releaseID, positions);
+      if (matched) return matched;
     }
+    return matchesFor(albumKey(album.artist, album.name), keys);
   }
 
   private importAlbum(state: ImportCursor, album: RemoteAlbum): KindItem[] {
@@ -427,7 +444,12 @@ export class SubsonicSource {
     const cover = album.coverArt ? this.url("getCoverArt", { id: album.coverArt, size: 640 }) : undefined;
     const art = cover ? [{ role: "poster", url: cover }, { role: "thumb", url: cover }] : undefined;
     const fields = { artistName, albumTitle: album.name, genres: album.genre ? [album.genre] : [] };
-    const matched = this.match(state, album);
+    const potential = this.match(state, album);
+    const ownTrackID = (track: RemoteTrack) => "ss-track-" + md5(this.address + ":" + track.id);
+    // Replaying a page can see the identities it already cached before Ether
+    // committed the upserts. Emit the same items again in that case.
+    const matched = potential && !album.song!.every(track =>
+      potential[trackKey(track.title, track.discNumber, track.track)] === ownTrackID(track)) ? potential : undefined;
     const artistArt = album.artistId ? this.lookup<{ scope: string; cover: string }>("artist-art", album.artistId) : undefined;
     const artistCover = artistArt?.scope === state.scope ? artistArt.cover : undefined;
     const artistItem: KindItem = { id: artistID, level: "artist", title: artistName, art: artistCover
@@ -443,7 +465,7 @@ export class SubsonicSource {
       const disc = track.discNumber || 1;
       const trackNumber = track.track || index + 1;
       const id = matched?.[trackKey(track.title, track.discNumber, track.track)] ||
-        "ss-track-" + md5(this.address + ":" + track.id);
+        ownTrackID(track);
       // Pick one copy deterministically if the same album exists in multiple folders.
       const previous = this.lookup<TrackCopy>("track", id);
       if (previous?.generation !== state.generation || previous.remoteID >= track.id) {
@@ -464,8 +486,8 @@ export class SubsonicSource {
       const tracks = items.filter(item => item.level === "track");
       const releaseID = mbid(album.musicBrainzId);
       for (const track of tracks) {
-        this.noteExisting(state.generation, albumKey(artistName, album.name), track);
-        if (releaseID) this.noteExisting(state.generation, releaseID, track);
+        this.noteExisting(state.generation, albumKey(artistName, album.name), track, false, releaseID);
+        if (releaseID) this.noteExisting(state.generation, releaseID, track, true);
       }
       const canonical = {
         id: albumID, deezerAlbumId: 0, artistId: artistID, deezerArtistId: 0, artistName,
