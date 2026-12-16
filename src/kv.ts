@@ -154,7 +154,8 @@ export function readSettings(env: HostEnv, reqSettings?: Record<string, unknown>
     "2000,2040,2045,3020,5000";
   const enrichMusicBrainz = base?.enrichMusicBrainz !== false;
   return {
-    playbackSources: readSourceOrder(base?.playbackSources, DEFAULT_PLAYBACK_SOURCES),
+    playbackSources: JSON.stringify(base?.playbackSources) === '["webdav","qobuz","releases"]'
+      ? DEFAULT_PLAYBACK_SOURCES : readSourceOrder(base?.playbackSources, DEFAULT_PLAYBACK_SOURCES),
     releaseSources: readSourceOrder(base?.playbackSourcesReleaseOrder, DEFAULT_RELEASE_SOURCES),
     qobuzQuality: base?.qobuzQuality === "cd" || base?.qobuzQuality === "mp3" ? base.qobuzQuality : "best",
     qualityPreference,

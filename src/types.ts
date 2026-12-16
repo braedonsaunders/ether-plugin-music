@@ -293,7 +293,7 @@ export type VideoQualityPreference = "uhd_preferred" | "1080p_preferred" | "bala
 export type CuratedSize = "compact" | "standard" | "large";
 export type ReleaseType = "album" | "ep" | "single" | "live" | "compilation";
 
-export const DEFAULT_PLAYBACK_SOURCES = ["webdav", "qobuz", "releases"] as const;
+export const DEFAULT_PLAYBACK_SOURCES = ["subsonic-source", "webdav", "qobuz", "releases"] as const;
 export type PlaybackSource = (typeof DEFAULT_PLAYBACK_SOURCES)[number];
 
 export const DEFAULT_RELEASE_SOURCES = ["debrid", "usenet", "plugin"] as const;

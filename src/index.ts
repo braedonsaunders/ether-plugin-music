@@ -17,6 +17,8 @@ import { SUBSONIC_PREFIX, SubsonicAdapter, hostedSubsonicHost, setServerVersion 
 import { QobuzSource } from "./qobuz.ts";
 import { WebDAVSource } from "./webdav.ts";
 
+import { SubsonicSource } from "./subsonic-source.ts";
+
 export const PLUGIN_VERSION = "0.4.12";
 setServerVersion(PLUGIN_VERSION);
 
@@ -61,7 +63,8 @@ export function createHandler(env?: HostEnv, subsonicHost?: () => import("./subs
     const catalog = new MusicCatalog(host, cache, dz, mb, settings);
     const qobuz = new QobuzSource(host, rawSettings);
     const webdav = new WebDAVSource(host, cache, rawSettings);
-    const resolver = new AlbumResolver(host, cache, catalog, settings, qobuz, webdav);
+    const source = new SubsonicSource(host, rawSettings);
+    const resolver = new AlbumResolver(host, cache, catalog, settings, qobuz, webdav, source);
 
     const body = parseBody(req);
     const handlerReadyAt = host.now();
@@ -83,6 +86,9 @@ export function createHandler(env?: HostEnv, subsonicHost?: () => import("./subs
           plugin: "ether.music",
           version: PLUGIN_VERSION,
         } };
+      }
+      if (path === "/ether/v1/setup/test-subsonic-source") {
+        return { status: 200, body: source.setup() };
       }
       if (path === "/ether/v1/setup/test-qobuz") {
         return { status: 200, body: qobuz.testConnection() };
@@ -186,13 +192,42 @@ export function createHandler(env?: HostEnv, subsonicHost?: () => import("./subs
           sort: body.sort ? String(body.sort) : undefined,
           desc: Boolean(body.desc),
         };
-        return { status: 200, body: catalog.browse(browseReq) };
+        if (browseReq.parentId?.startsWith("ss-") || browseReq.cursor?.startsWith("ss:")) {
+          const page = source.browse(browseReq.parentId || "", browseReq.cursor?.replace(/^ss:/, "") || "", browseReq.limit || 200);
+          if (!browseReq.parentId && page.nextCursor) page.nextCursor = "ss:" + page.nextCursor;
+          return { status: 200, body: page };
+        }
+        const page = catalog.browse(browseReq);
+        if (source.available && browseReq.level === "artist" && !browseReq.parentId && !page.nextCursor) {
+          page.nextCursor = "ss:0";
+        }
+        return { status: 200, body: page };
       }
 
       // 2. Incremental changes (never wipes viewer-searched / expanded / played items)
       if (path === "/ether/v1/kinds/music/changes") {
         const since = String(body.since || body.cursor || queryParam(req, "since") || queryParam(req, "cursor") || "");
-        return { status: 200, body: catalog.changes(since) };
+        // Keep discovery's cursor independent of the connected server's walk.
+        const previous = since.startsWith("ss:") ? JSON.parse(since.slice(3)) as {
+          discovery: string; source: string; continuing?: boolean; pages?: number;
+        } : { discovery: since, source: "" };
+        if (since && source.available && (previous.continuing || body.onDemand === true)) {
+          const page = source.changes(previous.source);
+          const pages = (previous.pages ?? 0) + 1;
+          const complete = page.complete || pages >= 200;
+          return { status: 200, body: {
+            ...page, complete, nextCursor: "ss:" + JSON.stringify({
+              discovery: previous.discovery, source: page.nextCursor ?? previous.source,
+              continuing: !complete, pages: complete ? 0 : pages,
+            }),
+          } };
+        }
+        const page = catalog.changes(previous.discovery);
+        return { status: 200, body: {
+          ...page, nextCursor: "ss:" + JSON.stringify({
+            discovery: page.nextCursor ?? previous.discovery, source: previous.source,
+          }),
+        } };
       }
 
       // 3. Live search across artists, albums, and tracks
@@ -227,6 +262,10 @@ export function createHandler(env?: HostEnv, subsonicHost?: () => import("./subs
           level: body.level ? String(body.level) : undefined,
           cursor: body.cursor ? String(body.cursor) : undefined,
         };
+        if (expandReq.parentId?.startsWith("ss-")) {
+          const page = source.browse(expandReq.parentId, expandReq.cursor || "", 200);
+          return { status: 200, body: { items: page.items, cursor: page.nextCursor } };
+        }
         try {
           const page = catalog.expand(expandReq);
           if (expandReq.facet === "decade" && !page.items?.length && page.cursor) {
@@ -246,7 +285,7 @@ export function createHandler(env?: HostEnv, subsonicHost?: () => import("./subs
       if (path.startsWith("/ether/v1/kinds/music/items/")) {
         const rawId = path.slice("/ether/v1/kinds/music/items/".length);
         const id = decodeURIComponent(rawId);
-        const item = catalog.getItem(id);
+        const item = id.startsWith("ss-") ? source.item(id) : catalog.getItem(id);
         if (!item) {
           return { status: 404, body: { error: { code: "not_found", message: "Item not found." } } };
         }

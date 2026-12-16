@@ -23,6 +23,7 @@ import type {
   VerifiedConcertRelease,
   VideoQualityPreference,
 } from "./types.ts";
+import { SubsonicSource, subsonicSourceID } from "./subsonic-source.ts";
 import { WebDAVSource, type VerifiedSceneFolder } from "./webdav.ts";
 import { KVCache, HOUR_MS, rethrowHostFault } from "./kv.ts";
 import { MusicCatalog, parseNumericId, albumExternalId, recordingOf } from "./catalog.ts";
@@ -1568,6 +1569,7 @@ export class AlbumResolver {
     settings: PluginSettings,
     qobuz?: QobuzSource,
     webdav?: WebDAVSource,
+    private readonly subsonic?: SubsonicSource,
   ) {
     this.env = env;
     this.cache = cache;
@@ -1639,6 +1641,9 @@ export class AlbumResolver {
     const skipWebDAV = excluded.delete(WebDAVSource.id);
     const skipDuplicate = excluded.delete(WebDAVSource.duplicateId);
     const skipQobuz = excluded.delete("qobuz");
+    const skipSubsonic = excluded.delete(subsonicSourceID);
+    const streamID = subsonicSourceID + "-stream";
+    const skipSubsonicStream = excluded.delete(streamID);
     const hostRefused = hostRefusedIds(req);
     if ((skipWebDAV && hostRefused.has(WebDAVSource.id)) ||
       (skipDuplicate && hostRefused.has(WebDAVSource.duplicateId))) {
@@ -1653,7 +1658,9 @@ export class AlbumResolver {
         : req.source === WebDAVSource.id || req.source === WebDAVSource.duplicateId
           ? "webdav"
           : undefined;
-    const order = requestedDirect === "webdav"
+    const order = req.source === subsonicSourceID || req.source === streamID
+      ? configured.filter(source => source === subsonicSourceID)
+      : requestedDirect === "webdav"
       ? (["webdav", ...configured.filter((source) => source !== "webdav")] as const)
         .filter((source) => configured.includes(source))
       : requestedDirect === "qobuz"
@@ -1673,7 +1680,17 @@ export class AlbumResolver {
       };
     };
     for (const source of order) {
-      if (source === "webdav") {
+      if (source === subsonicSourceID) {
+        if (!req.source || req.source === subsonicSourceID || req.source === streamID) {
+          const stream = skipSubsonic || req.source === streamID;
+          // Transcoded responses can lack a known size. Let the host choose
+          // the appropriate range fallback when opening the response.
+          const candidate = this.subsonic?.resolve(item, this.settings.qualityPreference, stream);
+          if (candidate && !(skipSubsonicStream && candidate.id === streamID)) {
+            return withSceneSkip({ sources: [candidate], ttlSec: 60 });
+          }
+        }
+      } else if (source === "webdav") {
         const normal = !skipWebDAV && (!req.source || req.source === WebDAVSource.id);
         const duplicate = !skipDuplicate && (!req.source || req.source === WebDAVSource.duplicateId);
         const startedAt = this.env.now();

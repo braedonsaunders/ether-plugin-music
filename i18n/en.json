@@ -13,5 +13,12 @@
   "release_sources_help": "Music looks for releases in this order. Remove a source to turn it off.",
   "release_source_debrid": "Torrents from your Debrid service",
   "release_source_usenet": "Usenet",
-  "release_source_plugins": "Other source plugins"
+  "release_source_plugins": "Other source plugins",
+  "subsonic_source": "Subsonic music server",
+  "subsonic_source_help": "Add music from a server such as Navidrome, Airsonic, or Gonic.",
+  "subsonic_address": "Server address",
+  "subsonic_username": "Username",
+  "subsonic_password": "Password",
+  "subsonic_folders": "Music folders",
+  "subsonic_folders_help": "Leave empty to add music from all folders."
 }
