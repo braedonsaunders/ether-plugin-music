@@ -139,7 +139,6 @@ function makeArt(xl?: string, big?: string): KindArtRef[] {
   const thumb = cbig || cxl || "";
   if (main) {
     art.push({ role: "poster", url: main, width: 1000, height: 1000 });
-    art.push({ role: "backdrop", url: main, width: 1000, height: 1000 });
   }
   if (thumb) {
     art.push({ role: "thumb", url: thumb, width: 500, height: 500 });
@@ -625,7 +624,7 @@ export class MusicCatalog {
         newReleaseAlbumIds: seed.newReleaseAlbumIds.slice(0, 4),
         classic: seed.classic,
       },
-      etag: `ar5-${seed.deezerId}-${seed.fans}-${seed.curation.length}`,
+      etag: `ar6-${seed.deezerId}-${seed.fans}-${seed.curation.length}`,
     };
   }
 
@@ -897,7 +896,7 @@ export class MusicCatalog {
         upc: album.upc,
         releaseGroupMbid: album.releaseGroupMbid,
       },
-      etag: `al5-${album.deezerAlbumId}-${album.trackCount}-${curation.join(",")}-${safeIndex}`,
+      etag: `al6-${album.deezerAlbumId}-${album.trackCount}-${curation.join(",")}-${safeIndex}`,
     };
   }
 
@@ -960,7 +959,7 @@ export class MusicCatalog {
           isrc: tr.isrc,
           upc: album.upc,
         },
-        etag: `tr5-${tr.deezerTrackId}-${tr.disc}-${idx + 1}-${tr.durationSec}`,
+        etag: `tr6-${tr.deezerTrackId}-${tr.disc}-${idx + 1}-${tr.durationSec}`,
       };
     });
   }
@@ -1891,7 +1890,7 @@ export class MusicCatalog {
         releaseType,
         hydrated: false,
       },
-      etag: `al4s-${al.id}-${al.fans || 0}-${safeIndex}`,
+      etag: `al5s-${al.id}-${al.fans || 0}-${safeIndex}`,
     };
   }
 
