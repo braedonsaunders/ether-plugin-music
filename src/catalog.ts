@@ -1,3 +1,4 @@
+import { ArtistBackgrounds } from "./artist-background.ts";
 import type {
   CanonicalAlbum,
   CanonicalTrack,
@@ -131,7 +132,7 @@ function albumCovers(album: DeezerAlbumSummary): [string, string] {
   return [cleanArtUrl(album.cover_xl) || thumb, thumb];
 }
 
-function makeArt(xl?: string, big?: string): KindArtRef[] {
+function makeArt(xl?: string, big?: string, background?: KindArtRef): KindArtRef[] {
   const art: KindArtRef[] = [];
   const cxl = cleanArtUrl(xl);
   const cbig = cleanArtUrl(big);
@@ -143,6 +144,7 @@ function makeArt(xl?: string, big?: string): KindArtRef[] {
   if (thumb) {
     art.push({ role: "thumb", url: thumb, width: 500, height: 500 });
   }
+  if (background) art.push(background);
   return art;
 }
 
@@ -330,6 +332,7 @@ export class MusicCatalog {
   private dz: DeezerClient;
   private mb: MusicBrainzClient;
   private settings: PluginSettings;
+  private backgrounds: ArtistBackgrounds;
 
   constructor(env: HostEnv, cache: KVCache, dz: DeezerClient, mb: MusicBrainzClient, settings: PluginSettings) {
     this.env = env;
@@ -337,6 +340,7 @@ export class MusicCatalog {
     this.dz = dz;
     this.mb = mb;
     this.settings = settings;
+    this.backgrounds = new ArtistBackgrounds(env, cache, settings.audioDBBackgrounds !== false);
   }
 
   private currentBucket(): string {
@@ -564,7 +568,7 @@ export class MusicCatalog {
    * one Deezer artist read each, remembered so later refreshes keep the art.
    */
   recordArtlessArtists(items: KindItem[]): void {
-    const artless = items.filter((it) => it && it.level === "artist" && (!it.art || it.art.length === 0)).map((it) => it.id);
+    const artless = items.filter((it) => it && it.level === "artist" && !it.art?.some((art) => art.role === "poster")).map((it) => it.id);
     if (artless.length === 0) return;
     const nowMs = this.env.now();
     const tried = pruneAndCapTried(this.cache.get<Record<string, number>>(BACKFILL_TRIED_KEY), nowMs);
@@ -607,6 +611,10 @@ export class MusicCatalog {
       fields.popularity = seed.fans;
     }
 
+    const background = this.backgrounds.cached(seed.deezerId);
+    const art = this.artistArt(seed);
+    if (background) art.push(background);
+
     return {
       id,
       level: "artist",
@@ -615,7 +623,7 @@ export class MusicCatalog {
       year,
       released,
       rating,
-      art: this.artistArt(seed),
+      art,
       fields,
       hints: {
         deezerArtistId: seed.deezerId,
@@ -624,7 +632,7 @@ export class MusicCatalog {
         newReleaseAlbumIds: seed.newReleaseAlbumIds.slice(0, 4),
         classic: seed.classic,
       },
-      etag: `ar6-${seed.deezerId}-${seed.fans}-${seed.curation.length}`,
+      etag: `ar6-${seed.deezerId}-${seed.fans}-${seed.curation.length}-${background?.url || ""}`,
     };
   }
 
@@ -712,6 +720,7 @@ export class MusicCatalog {
       const mbInfo = this.mb.lookupReleaseGroup(artistName, detail.title);
       if (mbInfo) {
         releaseGroupMbid = mbInfo.releaseGroupMbid;
+        this.backgrounds.rememberMbid(detail.artist.id, mbInfo.artistMbid);
         mbPrimary = mbInfo.primaryType;
         mbSecondary = mbInfo.secondaryTypes;
         // Prefer MusicBrainz's original first-release-date when Deezer has a remaster reissue date.
@@ -826,7 +835,7 @@ export class MusicCatalog {
     return canonical;
   }
 
-  buildAlbumItem(album: CanonicalAlbum, chartBonus = 0): KindItem {
+  buildAlbumItem(album: CanonicalAlbum, chartBonus = 0, backgroundArtistId = album.deezerArtistId): KindItem {
     const safeIndex = computeAlbumOrderIndex(album);
     const { year, unixSec } = parseReleaseDate(album.releaseDate);
     const effectiveYear = album.year || year;
@@ -834,12 +843,15 @@ export class MusicCatalog {
     const rating = popularityToRating(album.fans, chartBonus + (album.curation.includes("Charting") ? 0.5 : 0));
 
     const art = makeArt(album.coverXL, album.coverBig);
+    const background = this.backgrounds.cached(backgroundArtistId);
+    const hasCover = art.length > 0;
+    if (background) art.push(background);
     const curation = album.curation.filter((tag) => tag !== "New Release" && tag !== "Recent Release");
     // Legacy MusicBrainz-enriched entries may have lost the source edition's release date.
     const sourceDate = album.sourceReleaseDate ?? (album.releaseGroupMbid ? "" : album.releaseDate);
     const artistName = album.artistName.trim();
     const hasIdentity = album.title.trim() && artistName && !/^(?:unknown artist|artist(?: \d+)?)$/i.test(artistName);
-    if (hasIdentity && art.length > 0 && this.isRecentRelease(sourceDate) &&
+    if (hasIdentity && hasCover && this.isRecentRelease(sourceDate) &&
         (album.releaseType === "album" || album.releaseType === "ep") &&
         album.tracks.some((track) => track.deezerTrackId > 0 && track.title.trim())) {
       curation.push("Recent Release");
@@ -896,15 +908,16 @@ export class MusicCatalog {
         upc: album.upc,
         releaseGroupMbid: album.releaseGroupMbid,
       },
-      etag: `al6-${album.deezerAlbumId}-${album.trackCount}-${curation.join(",")}-${safeIndex}`,
+      etag: `al6-${album.deezerAlbumId}-${album.trackCount}-${curation.join(",")}-${safeIndex}-${background?.url || ""}`,
     };
   }
 
-  buildTrackItems(album: CanonicalAlbum): KindItem[] {
+  buildTrackItems(album: CanonicalAlbum, backgroundArtistId = album.deezerArtistId): KindItem[] {
     const { year, unixSec } = parseReleaseDate(album.releaseDate);
     const effectiveYear = album.year || year;
     const decade = decadeOfYear(effectiveYear);
-    const art = makeArt(album.coverXL, album.coverBig);
+    const background = this.backgrounds.cached(backgroundArtistId);
+    const art = makeArt(album.coverXL, album.coverBig, background);
 
     return album.tracks.map((tr, idx) => {
       const rankRating = tr.rank
@@ -959,7 +972,7 @@ export class MusicCatalog {
           isrc: tr.isrc,
           upc: album.upc,
         },
-        etag: `tr6-${tr.deezerTrackId}-${tr.disc}-${idx + 1}-${tr.durationSec}`,
+        etag: `tr6-${tr.deezerTrackId}-${tr.disc}-${idx + 1}-${tr.durationSec}-${background?.url || ""}`,
       };
     });
   }
@@ -1856,6 +1869,7 @@ export class MusicCatalog {
     }
 
     const [coverXL, coverBig] = albumCovers(al);
+    const background = this.backgrounds.cached(artist.deezerId);
 
     const fields: Record<string, unknown> = {
       genres,
@@ -1878,7 +1892,7 @@ export class MusicCatalog {
       year: year || undefined,
       released: unixSec || undefined,
       rating,
-      art: makeArt(coverXL, coverBig),
+      art: makeArt(coverXL, coverBig, background),
       fields,
       hints: {
         albumId,
@@ -1890,7 +1904,7 @@ export class MusicCatalog {
         releaseType,
         hydrated: false,
       },
-      etag: `al5s-${al.id}-${al.fans || 0}-${safeIndex}`,
+      etag: `al5s-${al.id}-${al.fans || 0}-${safeIndex}-${background?.url || ""}`,
     };
   }
 
@@ -1926,6 +1940,7 @@ export class MusicCatalog {
     // playlist, search or chart already stored when Deezer's artist lookup misses its budget.
     const knownName = dzArtist?.name || seedEntry?.name || page.data.find((a) => a.artist?.name)?.artist?.name || "";
     const artistName = knownName || `Artist ${deezerArtistId}`;
+    if (offset === 0) this.backgrounds.open(deezerArtistId, knownName);
 
     // Infer canonical genres from seed + discography genre_ids.
     const inferredGenres: string[] = [...(seedEntry?.genres || [])];
@@ -2009,7 +2024,7 @@ export class MusicCatalog {
       // Preserve full hydrated metadata if this album was already expanded earlier.
       const cachedFull = this.cache.get<CanonicalAlbum>(`album_v2:${albumExternalId(al.id)}`);
       if (cachedFull && cachedFull.tracks.length > 0) {
-        const fullItem = this.buildAlbumItem(cachedFull, seedEntry?.chartBonus || 0);
+        const fullItem = this.buildAlbumItem(cachedFull, seedEntry?.chartBonus || 0, deezerArtistId);
         fullItem.parentId = artistExternalId(deezerArtistId);
         add(fullItem);
       } else {
@@ -2088,17 +2103,33 @@ export class MusicCatalog {
     });
     if (!canonical) throw new Error(`Album ${deezerAlbumId}: catalogue unavailable`);
 
-    const albumItem = this.buildAlbumItem(canonical);
     const parentMap = this.cache.get<Record<string, number>>("exp:alb_parent:v1");
     const preferredArtistId = parentMap?.[String(deezerAlbumId)];
+    const backgroundArtistId = preferredArtistId || canonical.deezerArtistId;
+    this.openAlbumBackground(canonical, backgroundArtistId);
+    const albumItem = this.buildAlbumItem(canonical, 0, backgroundArtistId);
     if (preferredArtistId && preferredArtistId > 0) {
       albumItem.parentId = artistExternalId(preferredArtistId);
     }
-    const trackItems = this.buildTrackItems(canonical);
+    const trackItems = this.buildTrackItems(canonical, backgroundArtistId);
     return {
       items: [albumItem, ...trackItems],
       cursor: "",
     };
+  }
+
+  private openAlbumBackground(album: CanonicalAlbum, artistId: number): void {
+    if (artistId !== album.deezerArtistId) {
+      this.backgrounds.open(artistId, this.dz.getCachedArtist(artistId)?.name || "");
+      return;
+    }
+    if (album.releaseGroupMbid && this.settings.enrichMusicBrainz) {
+      const info = this.mb.cachedReleaseGroup(album.artistName, album.title);
+      if (info?.releaseGroupMbid === album.releaseGroupMbid) {
+        this.backgrounds.rememberMbid(artistId, info.artistMbid);
+      }
+    }
+    this.backgrounds.open(artistId, album.artistName);
   }
 
   /**
@@ -2479,8 +2510,8 @@ export class MusicCatalog {
         .filter((a) => a && a.id && a.name)
         .map((a) => {
           const built = this.artistItemFor(a.id, a.name);
-          if ((!built.art || built.art.length === 0) && (a.picture_xl || a.picture_big)) {
-            built.art = makeArt(a.picture_xl, a.picture_big);
+          if (!built.art?.some((art) => art.role === "poster") && (a.picture_xl || a.picture_big)) {
+            built.art = makeArt(a.picture_xl, a.picture_big, this.backgrounds.cached(a.id));
           }
           return built;
         });
@@ -2534,6 +2565,7 @@ export class MusicCatalog {
     if (arId) {
       const ar = this.dz.getArtist(arId);
       if (!ar) return null;
+      this.backgrounds.open(arId, ar.name);
       return this.buildArtistItem({
         deezerId: ar.id,
         name: ar.name,
@@ -2556,7 +2588,9 @@ export class MusicCatalog {
     const alId = parseNumericId(externalId, "al-");
     if (alId) {
       const canonical = this.loadCanonicalAlbum(alId, { allowMusicBrainz: true });
-      return canonical ? this.buildAlbumItem(canonical) : null;
+      if (!canonical) return null;
+      this.openAlbumBackground(canonical, canonical.deezerArtistId);
+      return this.buildAlbumItem(canonical);
     }
 
     if (externalId.startsWith("co-")) {

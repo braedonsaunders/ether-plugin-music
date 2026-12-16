@@ -1,7 +1,7 @@
 {
   "id": "ether.music",
   "name": "Music",
-  "version": "0.4.12",
+  "version": "0.4.13",
   "description": "Curated music discovery, live catalogue search across artists, albums, tracks and video concerts, playback through Scene-FTP, your Ether indexers and debrid sources, and a Subsonic / OpenSubsonic server for Symfonium, Feishin, Amperfy, Substreamer and other Subsonic apps.",
   "ether": {
     "protocol": 1,
@@ -31,6 +31,7 @@
       "network": [
         "api.deezer.com",
         "musicbrainz.org",
+        "www.theaudiodb.com",
         "coverartarchive.org",
         "*.archive.org",
         "lrclib.net",
@@ -41,6 +42,7 @@
         "scene-ftp.com"
       ],
       "secrets": [
+        "audioDBKey",
         "qobuzEmail",
         "qobuzPassword",
         "qobuzToken",
@@ -230,6 +232,11 @@
               "label": "MP3 (320 kbps)"
             }
           ]
+        },
+        "audioDBKey": {
+          "type": "string",
+          "kind": "secret",
+          "title": "$t:theaudiodb_key"
         },
         "qobuzEmail": {
           "type": "string",
@@ -996,6 +1003,16 @@
           ],
           "defaultEnabled": true,
           "testRoute": "/ether/v1/setup/test-qobuz"
+        },
+        {
+          "key": "theaudiodb",
+          "role": "enrichment",
+          "label": "$t:theaudiodb_name",
+          "description": "$t:theaudiodb_description",
+          "mediaKinds": ["music"],
+          "requiredFields": ["audioDBKey"],
+          "settings": ["audioDBKey"],
+          "defaultEnabled": true
         }
       ]
     },

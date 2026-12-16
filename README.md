@@ -4,6 +4,13 @@ Ether content plugin for a full music library. It covers artists, albums and tra
 
 Install it from **Plugins › Marketplace** in Ether.
 
+## Artist backgrounds
+
+Connect TheAudioDB in the Music settings and enter the private key from your
+paid [TheAudioDB account](https://www.theaudiodb.com/). Artist backgrounds are
+provided by TheAudioDB and loaded when you open an artist or album, or select a
+song to play in Plex.
+
 ## Scene-FTP
 
 In **Integrations › Scene-FTP**, enter your **Username** and **Password**. **Connections** defaults to 2, the free account limit.

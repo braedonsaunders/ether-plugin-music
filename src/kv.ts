@@ -163,6 +163,7 @@ export function readSettings(env: HostEnv, reqSettings?: Record<string, unknown>
     concertNewznabCategories: concertCats,
     curatedSize,
     enrichMusicBrainz,
+    audioDBBackgrounds: base["integration.theaudiodb.enabled"] !== false,
   };
 }
 

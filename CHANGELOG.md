@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.4.13
+
+- Music uses wide artist backgrounds from TheAudioDB when you connect a paid TheAudioDB account. Square album covers stay in their usual place.
+
 ## 0.4.12
 
 Thanks to machetie for these fixes.

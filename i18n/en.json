@@ -1,4 +1,7 @@
 {
+  "theaudiodb_name": "TheAudioDB",
+  "theaudiodb_description": "Artist backgrounds from TheAudioDB. A paid TheAudioDB account is required.",
+  "theaudiodb_key": "TheAudioDB key",
   "scene_ftp_name": "Scene-FTP",
   "scene_ftp_description": "Music from your Scene-FTP account.",
   "scene_ftp_address": "Scene-FTP address",

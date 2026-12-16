@@ -309,6 +309,7 @@ export interface PluginSettings {
   concertNewznabCategories: string;
   curatedSize: CuratedSize;
   enrichMusicBrainz: boolean;
+  audioDBBackgrounds?: boolean;
 }
 
 export interface CanonicalTrack {

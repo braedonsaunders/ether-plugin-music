@@ -31,6 +31,10 @@ export interface MBRecordingRelease {
   trackCount: number;
 }
 
+function releaseGroupCacheKey(artistName: string, albumTitle: string): string {
+  return `mb:rg:${normalizeText(artistName)}::${normalizeText(stripEditionSuffix(albumTitle))}`;
+}
+
 export class MusicBrainzClient {
   private env: HostEnv;
   private cache: KVCache;
@@ -40,6 +44,12 @@ export class MusicBrainzClient {
     this.cache = cache;
   }
 
+  cachedReleaseGroup(artistName: string, albumTitle: string): MBReleaseGroupInfo | null {
+    const key = releaseGroupCacheKey(artistName, albumTitle);
+    const cached = this.cache.get<MBReleaseGroupInfo | { miss: true }>(key);
+    return cached && !("miss" in cached) ? cached : null;
+  }
+
   /**
    * Look up a canonical MusicBrainz release-group for (artist, album).
    * Strictly enforces <= 1 req/s via KV interval gate and caches results for 30 days.
@@ -47,7 +57,7 @@ export class MusicBrainzClient {
    */
   lookupReleaseGroup(artistName: string, albumTitle: string): MBReleaseGroupInfo | null {
     const cleanTitle = stripEditionSuffix(albumTitle);
-    const cacheKey = `mb:rg:${normalizeText(artistName)}::${normalizeText(cleanTitle)}`;
+    const cacheKey = releaseGroupCacheKey(artistName, albumTitle);
     const cached = this.cache.get<MBReleaseGroupInfo | { miss: true }>(cacheKey);
     if (cached !== null) {
       return "miss" in cached ? null : cached;
@@ -96,7 +106,8 @@ export class MusicBrainzClient {
       for (const rg of list) {
         if (!rg.id || !rg.title) continue;
         const tSim = textSimilarity(cleanTitle, stripEditionSuffix(rg.title));
-        const acName = rg["artist-credit"]?.map((a) => a.name || a.artist?.name || "").join(" ") || "";
+        const credits = rg["artist-credit"] ?? [];
+        const acName = credits.map((a) => a.name || a.artist?.name || "").join(" ");
         const aSim = textSimilarity(artistName, acName);
         if (tSim < 0.65 || aSim < 0.55) continue;
 
@@ -112,7 +123,8 @@ export class MusicBrainzClient {
             primaryType: rg["primary-type"] || "Album",
             secondaryTypes: sec,
             firstReleaseDate: rg["first-release-date"] || undefined,
-            artistMbid: rg["artist-credit"]?.[0]?.artist?.id || undefined,
+            artistMbid: credits.length === 1 && acName.trim().toLowerCase() === artistName.trim().toLowerCase()
+              ? credits[0].artist?.id : undefined,
           };
         }
       }
