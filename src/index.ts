@@ -194,11 +194,13 @@ export function createHandler(env?: HostEnv, subsonicHost?: () => import("./subs
         };
         if (browseReq.parentId?.startsWith("ss-") || browseReq.cursor?.startsWith("ss:")) {
           const page = source.browse(browseReq.parentId || "", browseReq.cursor?.replace(/^ss:/, "") || "", browseReq.limit || 200);
-          if (!browseReq.parentId && page.nextCursor) page.nextCursor = "ss:" + page.nextCursor;
+          if (!browseReq.parentId?.startsWith("ss-") && page.nextCursor) page.nextCursor = "ss:" + page.nextCursor;
           return { status: 200, body: page };
         }
         const page = catalog.browse(browseReq);
-        if (source.available && browseReq.level === "artist" && !browseReq.parentId && !page.nextCursor) {
+        if (!page.nextCursor &&
+          ((browseReq.level === "artist" && !browseReq.parentId) || browseReq.level === "album") &&
+          source.hasChildren(browseReq.parentId || "")) {
           page.nextCursor = "ss:0";
         }
         return { status: 200, body: page };
@@ -209,16 +211,16 @@ export function createHandler(env?: HostEnv, subsonicHost?: () => import("./subs
         const since = String(body.since || body.cursor || queryParam(req, "since") || queryParam(req, "cursor") || "");
         // Keep discovery's cursor independent of the connected server's walk.
         const previous = since.startsWith("ss:") ? JSON.parse(since.slice(3)) as {
-          discovery: string; source: string; continuing?: boolean; pages?: number;
+          discovery: string; source: string; pages?: number; discoveryNext?: boolean;
         } : { discovery: since, source: "" };
-        if (since && source.available && (previous.continuing || body.onDemand === true)) {
+        if (since && !previous.discoveryNext && (source.available || source.hasIndex) && body.onDemand === true) {
           const page = source.changes(previous.source);
           const pages = (previous.pages ?? 0) + 1;
-          const complete = page.complete || pages >= 200;
+          const complete = !page.complete && pages >= 900;
           return { status: 200, body: {
             ...page, complete, nextCursor: "ss:" + JSON.stringify({
               discovery: previous.discovery, source: page.nextCursor ?? previous.source,
-              continuing: !complete, pages: complete ? 0 : pages,
+              pages: complete || page.complete ? 0 : pages, discoveryNext: page.complete,
             }),
           } };
         }
@@ -226,6 +228,7 @@ export function createHandler(env?: HostEnv, subsonicHost?: () => import("./subs
         return { status: 200, body: {
           ...page, nextCursor: "ss:" + JSON.stringify({
             discovery: page.nextCursor ?? previous.discovery, source: previous.source,
+            discoveryNext: !page.complete && previous.discoveryNext,
           }),
         } };
       }
@@ -262,12 +265,17 @@ export function createHandler(env?: HostEnv, subsonicHost?: () => import("./subs
           level: body.level ? String(body.level) : undefined,
           cursor: body.cursor ? String(body.cursor) : undefined,
         };
-        if (expandReq.parentId?.startsWith("ss-")) {
-          const page = source.browse(expandReq.parentId, expandReq.cursor || "", 200);
-          return { status: 200, body: { items: page.items, cursor: page.nextCursor } };
+        if (expandReq.parentId &&
+          (expandReq.parentId.startsWith("ss-") || expandReq.cursor?.startsWith("ss:"))) {
+          const page = source.browse(expandReq.parentId, expandReq.cursor?.replace(/^ss:/, "") || "", 200);
+          const cursor = page.nextCursor && !expandReq.parentId.startsWith("ss-")
+            ? "ss:" + page.nextCursor : page.nextCursor;
+          return { status: 200, body: { items: page.items, cursor } };
         }
         try {
           const page = catalog.expand(expandReq);
+          if (!page.cursor && !page.nextCursor && expandReq.parentId?.startsWith("ar-") &&
+            source.hasChildren(expandReq.parentId)) page.cursor = "ss:0";
           if (expandReq.facet === "decade" && !page.items?.length && page.cursor) {
             return { status: 200, body: { items: [], job: "/ether/job/expand-decade" } };
           }

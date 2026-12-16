@@ -20,5 +20,5 @@
   "subsonic_username": "Username",
   "subsonic_password": "Password",
   "subsonic_folders": "Music folders",
-  "subsonic_folders_help": "Leave empty to add music from all folders."
+  "subsonic_folders_help": "Test the connection to see your folders. Leave empty to add music from all folders."
 }

@@ -38,7 +38,8 @@
         "www.qobuz.com",
         "play.qobuz.com",
         "streaming-qobuz-std.akamaized.net",
-        "scene-ftp.com"
+        "scene-ftp.com",
+        "operator"
       ],
       "secrets": [
         "qobuzEmail",
@@ -272,7 +273,7 @@
         },
         "subsonicSourceFolders": {
           "type": "array",
-          "kind": "chips",
+          "kind": "multiSelect",
           "items": {
             "type": "string"
           },
@@ -944,7 +945,8 @@
           },
           "sync": {
             "mode": "pull",
-            "refresh": "6h"
+            "refresh": "6h",
+            "onOpen": true
           },
           "match": {
             "thresholdDefault": 0.72
