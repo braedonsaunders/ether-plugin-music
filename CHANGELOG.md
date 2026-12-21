@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.4.13
+
+- Play the original album tracks from verified deluxe and reissue releases when the exact edition is unavailable. Bonus files, duplicate tracks, live takes and demos are left out of the studio track list.
+- Keep searching when a release name matches but its files fail verification.
+- Recover missing ISRCs from Deezer or MusicBrainz so the same recording can be found on singles, EPs and compilations, even when the album search is inconclusive.
+
+Thanks to cr1spyduck8248 for reporting the issue and sharing the playback details.
+
 ## 0.4.12
 
 Thanks to machetie for these fixes.
