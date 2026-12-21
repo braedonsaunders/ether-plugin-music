@@ -419,6 +419,14 @@ export class DeezerClient {
     return Array.isArray(res?.data) ? res!.data : [];
   }
 
+  /** Exact track detail can carry an ISRC omitted by the album track list. */
+  getTrack(trackId: number, timeoutMs = 1500): DeezerTrack | null {
+    const track = this.getJson<DeezerTrack>(`/track/${trackId}`, `dz:track:${trackId}`, 7 * 24 * HOUR_MS, timeoutMs, {
+      compact: (raw) => ({ id: raw.id, title: raw.title, duration: raw.duration, isrc: raw.isrc }),
+    });
+    return track?.id === trackId ? track : null;
+  }
+
   /** One track by its ISRC (keyless); null when Deezer has none. */
   getTrackByIsrc(isrc: string, timeoutMs = 2500): DeezerTrack | null {
     const code = isrc.trim().toUpperCase();

@@ -42,6 +42,14 @@ export function stripEditionSuffix(title: string): string {
   return out || String(title || "").trim();
 }
 
+/** Recording identity keeps version qualifiers other than a mastering change. */
+export function recordingTitleKey(title: string): string {
+  return indexerQueryText(title.replace(
+    /(?:\s*[(\[]|\s+[-–—]\s+|\s+)(?:(?:19|20)\d{2}\s+)?(?:re-?master(?:ed)?)(?:\s+(?:19|20)\d{2})?\s*[)\]]?$/i,
+    "",
+  )).toLowerCase();
+}
+
 const SERIES_MARKERS: Record<string, string> = {
   vol: "volume", volume: "volume", part: "part", pt: "part",
   chapter: "chapter", chap: "chapter", ch: "chapter", episode: "episode", ep: "episode",

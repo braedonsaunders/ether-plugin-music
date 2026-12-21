@@ -383,6 +383,8 @@ export interface VerifiedAlbumRelease {
   isUnconfirmedDebridFallback?: boolean;
   /** True when the release only matched a subset of canonical album tracks (e.g. partial folder or shorter edition). */
   partial?: boolean;
+  /** True when additional files were omitted from a verified full-coverage edition. */
+  superset?: boolean;
   /** Map from canonical track ID (e.g. "tr-3135553") -> matched file in release. */
   tracks: Record<string, TrackFileMapping>;
 }

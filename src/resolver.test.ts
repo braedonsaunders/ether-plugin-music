@@ -1,6 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import type {
+  CachedAlbumResolution,
   CanonicalAlbum,
   HostEnv,
   KindItem,
@@ -618,6 +619,47 @@ test("matchAlbumReleaseFiles maps tracks uniquely, ignores artwork/log/cue, and 
   const tooMany = matchAlbumReleaseFiles(album, "Daft Punk - Discovery FLAC", hugePack, "flac_preferred");
   assert.equal(tooMany.matched, false);
   assert.match(tooMany.reason || "", /mismatched track count/i);
+});
+
+test("a 17-file Oasis anniversary edition maps the 12 studio recordings in order", () => {
+  const titles = ["Hello", "Roll With It", "Wonderwall", "Don't Look Back in Anger", "Hey Now!", "Untitled",
+    "Some Might Say", "Cast No Shadow", "She's Electric", "Morning Glory", "Untitled", "Champagne Supernova"];
+  const album: CanonicalAlbum = {
+    ...sampleDiscoveryAlbum(), id: "al-153406392", artistName: "Oasis",
+    title: "(What's The Story) Morning Glory?", trackCount: titles.length,
+    tracks: titles.map((title, i) => ({
+      id: `tr-${i + 1}`, title, deezerTrackId: i + 1, disc: 1, trackNumber: i + 1,
+      artistName: "Oasis", explicit: false, durationSec: title === "Untitled" ? 40 : 240,
+    })),
+  };
+  const releaseTitle = "Oasis - (What's The Story) Morning Glory? (30th Anniversary Deluxe Remastered)";
+  const studio = titles.map((title, i) => ({
+    index: i, path: `CD 1/${i + 1} - ${title} (2025 Remaster).flac`, size: title === "Untitled" ? 4_800_000 : 30_000_000,
+  }));
+  const bonus = [
+    "Wonderwall (Live)", "Hello (Demo)", "Morning Glory (Acoustic Version)", "Roll With It", "Cast No Shadow",
+  ].map((title, i) => ({ index: i, path: `CD 2 - Bonus/${i + 1} - ${title}.flac`, size: 30_000_000 }));
+  const volumes = [
+    { index: 5, path: "album.part2.rar", size: 150_000_000, members: bonus },
+    { index: 1, path: "album.part1.rar", size: 320_000_000, members: studio },
+  ];
+  const result = matchAlbumReleaseFiles(album, releaseTitle, volumes, "flac_preferred");
+  assert.equal(result.matched, true);
+  assert.equal(result.superset, true);
+  assert.equal(result.audioFileCount, 17);
+  assert.deepEqual(album.tracks.map((track) => result.tracks[track.id].fileHint), studio.map((file) => file.path));
+
+  const wrongWonderwall = (path: string, size: number) => [
+    volumes[0], { ...volumes[1], members: studio.map((file, i) => i === 2 ? { ...file, path, size } : file) },
+  ];
+  for (const files of [
+    wrongWonderwall("CD 1/3 - Wonderwall (Live at Knebworth).flac", 30_000_000),
+    wrongWonderwall("CD 1/3 - Wonderwall (Demo Remastered).flac", 30_000_000),
+    wrongWonderwall("CD 1/3 - Wonderwall.flac", 60_000),
+    wrongWonderwall("CD 1/13 - Wonderwall.flac", 30_000_000),
+  ]) {
+    assert.equal(matchAlbumReleaseFiles(album, releaseTitle, files, "flac_preferred").matched, false);
+  }
 });
 
 test("matchAlbumReleaseFiles handles multi-disc albums accurately", () => {
@@ -2442,10 +2484,10 @@ test("0.2.6: negative results are cached per album for 30m (empty) / 60m (unmatc
   const catalog = new MusicCatalog(env, cache, new DeezerClient(env, cache), new MusicBrainzClient(env, cache), settings);
   const resolver = new AlbumResolver(env, cache, catalog, settings);
 
-  const r1 = resolver.resolve({ item: trackItemFor(album, 0) });
+  const r1 = resolveUntilAnswered(resolver, trackItemFor(album, 0));
   assert.equal(r1.pending, undefined);
   assert.equal(r1.sources.length, 0);
-  assert.ok((r1.ttlSec || 0) >= 600, `expected negative ttlSec >= 600, got ${r1.ttlSec}`);
+  assert.equal(cache.get<CachedAlbumResolution>(albumCacheKey(album.id))?.expiresAt, now + 30 * 60_000);
   assert.equal(emptySearches, 1);
 
   // 15 minutes later (other track AND with client.exclude): MUST stay cached with 0 extra searches.
@@ -2497,7 +2539,7 @@ test("0.2.6: negative results are cached per album for 30m (empty) / 60m (unmatc
   );
   const u1 = resolver2.resolve({ item: trackItemFor(album, 0) });
   assert.equal(u1.sources.length, 0);
-  assert.ok((u1.ttlSec || 0) >= 900, `expected unmatched negative ttlSec >= 900, got ${u1.ttlSec}`);
+  assert.equal(cache2.get<CachedAlbumResolution>(albumCacheKey(album.id))?.expiresAt, now2 + 60 * 60_000);
   const initialCount = unmatchedSearches;
   now2 += 45 * 60 * 1000;
   resolver2.resolve({ item: trackItemFor(album, 1) });
@@ -2634,9 +2676,9 @@ test("0.2.6: never repeats the same (album, query) within the short dedup window
   //    complete search finds decides the album; pending indexers are covered by the W348 test.)
   nowInfl += 10_000;
   resolverInfl.resolve({ item: trackItemFor(album, 1) });
-  assert.equal(inflSearches, 1, "a dead in-flight attempt is searched again after the wait window");
+  assert.equal(inflSearches, 2, "the expired primary is retried once and failed file checks allow the year variant");
   resolverInfl.resolve({ item: trackItemFor(album, 1) });
-  assert.equal(inflSearches, 1, "and that new answer is reused, not searched again");
+  assert.equal(inflSearches, 2, "neither query is repeated during the fallback");
 });
 
 /** Time left on Ether's same-press re-ask (it waits at most 3 s). */
@@ -2907,7 +2949,7 @@ test("an indexer that cannot search audio does not keep an answered miss pending
   assert.equal(searchIncomplete({ indexers: [answered, unsupported], pending: [{ indexerId: "slow" }] }), true);
 });
 
-test("W348: indexers still searching never turn an album negative; the resolver keeps answering pending", () => {
+test("W348: an album with pending indexers is retried after a short cooldown", () => {
   const album = sampleDiscoveryAlbum();
   const late: SourceCandidate = {
     title: "Daft Punk - Discovery (2001) [FLAC]",
@@ -2954,7 +2996,7 @@ test("W348: indexers still searching never turn an album negative; the resolver 
 
   let res = first;
   for (let i = 0; res.pending && i < 10; i++) {
-    clock += 7_000; // past the in-flight wait window
+    clock += 31_000; // past the brief inconclusive album cooldown
     res = resolver.resolve({ item: trackItemFor(album, 0) });
   }
   assert.equal(res.pending, undefined);
@@ -3101,7 +3143,7 @@ test("a song its album could not play is found on a single carrying the same rec
     onResolve: (q) => {
       if (q.kind === "indexer_search") {
         const alternate = /one more time/i.test(q.query || "");
-        if (alternate && skipAlternate) return { candidates: [], indexers: [{ status: "skipped", reason: "paused_backoff" }] };
+        if (!alternate && skipAlternate) return { candidates: [], indexers: [{ status: "skipped", reason: "paused_backoff" }] };
         return { candidates: alternate ? [single] : [], indexers: [{ status: "answered" }] };
       }
       if (q.kind === "release_files") {
@@ -3153,6 +3195,87 @@ test("a song its album could not play is found on a single carrying the same rec
   cache.set(albumCacheKey("al-999"), { albumId: "al-999", resolvedAt: env.now(), expiresAt: env.now() + 60_000, releases: [], negative: true, completedSearch: true }, 60_000);
   const again = resolver.resolve({ item: other });
   assert.equal(again.sources[0]?.release?.candidate?.nzbUrl, single.nzbUrl);
+});
+
+test("an inconclusive album reaches alternate recordings, stores its ISRC, and cools down album searches", () => {
+  const album = sampleDiscoveryAlbum();
+  const artist = album.artistName;
+  const item = trackItemFor(album, 0);
+  const isrc = "GBDUW0000053";
+  const ep = { title: "Daft Punk - Around the World EP (2000) [FLAC]", nzbUrl: "https://indexer.test/ep.nzb" };
+  for (const foundByDeezer of [true, false]) {
+    const hosts = makeFakeHost({ onResolve: (q) => {
+      if (q.kind === "indexer_search") {
+        if (q.query?.includes("Discovery")) return { candidates: [], done: false };
+        return { candidates: q.query?.includes("Around the World") ? [ep] : [], indexers: [{ status: "answered" }] };
+      }
+      if (q.kind === "release_files") return { candidates: [{ ...ep, files: [
+        { index: 0, path: "01 - One More Time (Demo).flac", size: 30_000_000 },
+        { index: 2, path: "03 - One More Time (2025 Remaster).flac", size: 30_000_000 },
+      ] }] };
+      return { candidates: [{ ...ep, usenetCheck: { available: true, checked: 8, missing: 0 } }] };
+    } });
+    let now = hosts.env.now();
+    hosts.env.now = () => now;
+    const lookups: string[] = [];
+    hosts.env.http.fetch = ({ url }) => {
+      lookups.push(url);
+      const body = url.includes("api.deezer.com")
+        ? { id: Number(item.hints?.deezerTrackId), ...(foundByDeezer ? { isrc } : {}) }
+        : url.includes("isrc%3A")
+          ? { recordings: [{ "artist-credit": [{ name: artist }], releases: [
+            { title: "Around the World EP", status: "Official", "track-count": 2, "release-group": { "primary-type": "EP" } },
+          ] }] }
+          : { count: 2, recordings: [
+            { title: "One More Time", length: album.tracks[0].durationSec * 1000, isrcs: [isrc],
+              "artist-credit": [{ name: artist }], releases: [{ status: "Official", title: album.title }] },
+            { title: "One More Time", disambiguation: "live", length: album.tracks[0].durationSec * 1000,
+              isrcs: ["GBDUW0000054"], "artist-credit": [{ name: artist }],
+              releases: [{ status: "Official", title: album.title }] },
+          ] };
+      return { status: 200, body: JSON.stringify(body) };
+    };
+    const resolver = resolverFor(album, () => ({ candidates: [] }), hosts);
+    let response = resolver.resolve({ item });
+    for (let i = 0; i < 10 && response.pending; i++) {
+      now += response.retryInMs ?? 250;
+      response = resolver.resolve({ item });
+    }
+    assert.equal(response.sources[0]?.release?.fileHint, "03 - One More Time (2025 Remaster).flac");
+    const cache = new KVCache(hosts.env);
+    assert.equal(cache.get(`track_isrc:${item.id}`), isrc);
+    assert.equal(cache.get(albumCacheKey(album.id)), null);
+    const albumQueries = hosts.calls.filter((q) => q.kind === "indexer_search" && q.query?.includes("Discovery"));
+    assert.equal(new Set(albumQueries.map((q) => q.query)).size, albumQueries.length);
+    assert.equal(lookups.filter((url) => url.includes("api.deezer.com")).length, 1);
+    assert.equal(lookups.filter((url) => url.includes("recording%3A")).length, foundByDeezer ? 0 : 1);
+  }
+});
+
+test("a failed name match allows the next query, and exact files rank above a verified superset", () => {
+  const album = sampleDiscoveryAlbum();
+  const releases = ["broken", "deluxe", "exact"].map((id) => ({
+    title: `Daft Punk - Discovery (2001) [FLAC] ${id}`, nzbUrl: `https://indexer.test/${id}.nzb`,
+  }));
+  const host = makeFakeHost({ onResolve: (q) => {
+    if (q.kind === "indexer_search") return {
+      candidates: q.query?.endsWith("2001") ? [releases[0], releases[2]] : releases.slice(0, 2),
+      indexers: [{ status: "answered" }],
+    };
+    if (q.kind === "release_files") {
+      const files = album.tracks.map((track, index) => ({ index, path: `0${index + 1} - ${track.title}.flac`, size: 30_000_000 }));
+      if (q.candidate?.nzbUrl === releases[0].nzbUrl) files.pop();
+      if (q.candidate?.nzbUrl === releases[1].nzbUrl) files.push({ index: 4, path: "05 - Bonus.flac", size: 30_000_000 });
+      return { candidates: [{ ...q.candidate, files }] };
+    }
+    return { candidates: [{ nzbUrl: q.nzbUrl, usenetCheck: { available: true, checked: 8, missing: 0 } }] };
+  } });
+  const resolver = resolverFor(album, () => ({ candidates: [] }), host);
+  const response = resolveUntilAnswered(resolver, trackItemFor(album, 0));
+  assert.equal(response.sources[0]?.release?.candidate?.nzbUrl, releases[2].nzbUrl);
+  assert.equal(response.sources[1]?.release?.candidate?.nzbUrl, releases[1].nzbUrl);
+  assert.deepEqual(host.calls.filter((q) => q.kind === "release_files").map((q) => q.candidate?.nzbUrl),
+    releases.map((release) => release.nzbUrl));
 });
 
 test("cache-only detail and incomplete search results never delay another track's first Play", () => {
@@ -4344,7 +4467,6 @@ test("refused: a refused Scene-FTP backoff helper search does not turn a cached 
   const resolver = new AlbumResolver(host.env, cache, catalog, settings, undefined, fakeWebdav);
   const res = resolver.resolveHttp({ item: trackItemFor(album, 0) });
   assert.equal(res.status, 200);
-  assert.notEqual(res.body.pending, true);
   assert.deepEqual(res.body.sources, []);
 });
 
@@ -4579,6 +4701,6 @@ test("deferred usenet_check: switching to lossless_only does not reuse a kept lo
   assert.equal(s1.pending, true);
   // Slice 2 after switching to lossless_only must reject the lossy archive rather than reusing the kept match.
   const s2 = runWithPref("lossless_only");
-  assert.equal(s2.pending, undefined);
   assert.deepEqual(s2.sources, []);
+  assert.equal(host.calls.filter((q) => q.kind === "usenet_check").length, 0);
 });

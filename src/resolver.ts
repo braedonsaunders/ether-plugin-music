@@ -33,6 +33,7 @@ import {
   audioFormatOfPath,
   normalizedTextSimilarity,
   coreReleaseTitle,
+  recordingTitleKey,
   stripJunkTitleTail,
   indexerQueryText,
   isArchivePath,
@@ -82,11 +83,11 @@ const MAX_USENET_PROBES = 5;
 const MAX_USENET_CHECKS_PER_ALBUM = 4;
 
 export function albumCacheKey(albumId: string): string {
-  return `alb_rel_v10:${albumId}`;
+  return `alb_rel_v11:${albumId}`;
 }
 
 function recordingPlanKey(isrc: string): string {
-  return `rec_plan_v2:${isrc}`;
+  return `rec_plan_v3:${isrc}`;
 }
 
 /** At most this many other releases of a song are searched for it. */
@@ -95,6 +96,7 @@ const MAX_RECORDING_RELEASES = 4;
 interface RecordingPlan {
   candidates: Array<{ title: string; artistName: string; year: number; releaseType: ReleaseType; trackCount: number }>;
   idx: number;
+  incomplete?: boolean;
 }
 
 /**
@@ -154,6 +156,7 @@ export function pickRecordingReleases(releases: MBRecordingRelease[], ownAlbumTi
   };
   const out: RecordingPlan["candidates"] = [];
   for (const r of [...releases].sort((a, b) => rank(a) - rank(b))) {
+    if (r.secondaryTypes.some((type) => /^(live|demo|remix)$/i.test(type))) continue;
     const key = normalizeText(stripEditionSuffix(r.title));
     if (!key || key === own || seen.has(key)) continue;
     seen.add(key);
@@ -164,7 +167,7 @@ export function pickRecordingReleases(releases: MBRecordingRelease[], ownAlbumTi
 }
 
 function albumStageKey(albumId: string): string {
-  return `alb_stage_v8:${albumId}`;
+  return `alb_stage_v9:${albumId}`;
 }
 
 export function concertCacheKey(concertId: string): string {
@@ -199,6 +202,7 @@ const MAX_INCONCLUSIVE_SEARCHES = 8;
 const INCONCLUSIVE_WINDOW_MS = 3 * 60 * 1000;
 /** An answer some indexers did not finish is reused only briefly. */
 const INCOMPLETE_MEMO_TTL_MS = 30 * 1000;
+const ALBUM_RETRY_MS = 30_000;
 /** A refused answer pends this long before the host asks again. */
 const REFUSED_RETRY_MS = 1000;
 const UNCONFIRMED_NEGATIVE_GRACE_MS = 2 * 60 * 1000;
@@ -303,6 +307,11 @@ interface ConcertResolveStage {
   searchIncomplete?: boolean;
 }
 
+interface AlbumSearchProgress {
+  nextQuery: number;
+  emptyQueries: string[];
+}
+
 interface ResolveStage {
   album: CanonicalAlbum;
   preRanked: Array<{ cand: SourceCandidate; score: number }>;
@@ -312,6 +321,8 @@ interface ResolveStage {
   pluginProbed?: boolean;
   archiveFallbacks: VerifiedAlbumRelease[];
   debridFallbacks: VerifiedAlbumRelease[];
+  search?: AlbumSearchProgress;
+  previousRefs?: string[];
   excludedSig: string;
   rawCandidateCount?: number;
   usenetChecksUsed?: number;
@@ -751,6 +762,7 @@ export function expandReleaseFiles(files: ReleaseFile[]): ExpandedReleaseFile[] 
 export interface AlbumFileMatchResult {
   matched: boolean;
   partial?: boolean;
+  superset?: boolean;
   isArchive?: boolean;
   reason?: string;
   averageConfidence: number;
@@ -763,7 +775,7 @@ export interface AlbumFileMatchResult {
  * Verify a candidate release's file list against the canonical album tracklist.
  * - Expands archive inner members (f.members) when returned by release_files.
  * - Filters to audio files (ignoring .jpg/.cue/.log/.nfo/.par2).
- * - Enforces strict track-count guard (rejects missing tracks & multi-album packs).
+ * - Bounds the size of the release and requires exact, ordered matches for larger editions.
  * - Maps every canonical track 1-to-1 to its exact file/member by disc/track number, title, and duration/size.
  */
 export function matchAlbumReleaseFiles(
@@ -826,14 +838,18 @@ export function matchAlbumReleaseFiles(
   }
   // One song on another release: the release's own size bounds the files, not the target's.
   const sizeBasis = album.recordingTarget ? Math.max(album.recordingTarget.releaseTrackCount, canonicalCount) : canonicalCount;
-  const maxAllowedFiles = sizeBasis + Math.min(4, Math.max(2, Math.floor(sizeBasis * 0.25)));
-  if (audioFiles.length > maxAllowedFiles) {
+  const extraFiles = Math.min(4, Math.max(2, Math.floor(sizeBasis * 0.25)));
+  const superset = !album.recordingTarget && !opts?.allowPartial && !opts?.allowIncomplete &&
+    audioFiles.length > canonicalCount;
+  const maxAllowedFiles = sizeBasis + (superset && canonicalCount > 1 ? Math.min(80, sizeBasis * 2) : extraFiles);
+  if (audioFiles.length > maxAllowedFiles ||
+      (superset && /\b(?:discography|box\s*set|complete albums|collection of albums)\b/i.test(releaseTitle))) {
     return emptyFail(`mismatched track count: ${audioFiles.length} audio files vs ${canonicalCount} expected`);
   }
 
   // Precompute normalized title forms ONCE per file & track (critical for 40-80 track box sets in WASM).
   const exactTitle = (title: string) => indexerQueryText(title).toLowerCase();
-  const albumArtist = opts?.allowPartial ? exactTitle(album.artistName) : "";
+  const albumArtist = exactTitle(album.artistName);
   // Read names the way the whole release is laid out, not file by file:
   // - a prefix every name shares ("Artist - Album - 01 Title.flac") is not part of the title;
   // - "101", "102", ... on every file is disc 1, track 1, 2, ... even on a one-disc album.
@@ -880,6 +896,10 @@ export function matchAlbumReleaseFiles(
       ...af,
       parsed,
       exactFileTitle: opts?.allowPartial ? exactTitle(parsed.titleWithArtist) : "",
+      recordingKey: recordingTitleKey(parsed.titleWithArtist),
+      alternateFolder: /\b(?:live at|live in|live from|demos?|rehearsals?|outtakes?|acoustic versions?|remixes|alternate takes?)\b/i
+        .test(indexerQueryText(pp.dir + (af.file.archivePath || ""))) ||
+        /(?:^|\/)(?:(?:cd|disc|disk)[ ._-]*\d+[ ._-]*)?live(?:\/|$)/i.test(pp.dir),
       guessNorm: normalizeText(parsed.titleGuess),
       cleanGuessNorm: normalizeText(cleanGuess),
       cleanBaseNorm: normalizeText(cleanBase),
@@ -934,6 +954,7 @@ export function matchAlbumReleaseFiles(
       tr,
       exactTrackTitle: opts?.allowPartial ? exactTitle(tr.title) : "",
       trackArtist: opts?.allowPartial ? exactTitle(tr.artistName) : "",
+      recordingKey: recordingTitleKey(tr.title),
       titleNorm: normalizeText(tr.title),
       cleanTitleNorm: normalizeText(cleanTitle),
     };
@@ -960,13 +981,15 @@ export function matchAlbumReleaseFiles(
   }
 
   // Compute pairwise match scores between every canonical track and every audio file.
+  const strictRecording = superset || Boolean(album.recordingTarget);
+  const alternateVersion = /\b(?:live|demo|rehearsal|outtake|acoustic|remix|alternate take|radio edit)\b/i;
   type Pair = { trackIdx: number; fileIdx: number; score: number; titleSim: number; sizeDistance: number };
   const pairs: Pair[] = [];
 
   for (let ti = 0; ti < preparedTracks.length; ti++) {
     const { tr, exactTrackTitle, trackArtist, titleNorm, cleanTitleNorm } = preparedTracks[ti];
 
-    const alignedIndex = numberedIndexes?.[ti];
+    const alignedIndex = strictRecording ? undefined : numberedIndexes?.[ti];
     if (alignedIndex === -1) continue;
     const end = alignedIndex === undefined ? parsedFiles.length : alignedIndex + 1;
     for (let fi = alignedIndex ?? 0; fi < end; fi++) {
@@ -975,7 +998,21 @@ export function matchAlbumReleaseFiles(
 
       // 1. Title similarity (primary signal, 0..0.55) with O(1) exact-match fast path.
       let titleSim: number;
-      if (opts?.allowPartial) {
+      const recordingKey = preparedTracks[ti].recordingKey;
+      const artist = exactTitle(tr.artistName) || albumArtist;
+      const exactRecording = Boolean(recordingKey) &&
+        (pf.recordingKey === recordingKey || pf.recordingKey === `${artist} ${recordingKey}`);
+      if (!exactRecording && alternateVersion.test(pf.recordingKey) && !alternateVersion.test(recordingKey)) continue;
+      if (strictRecording) {
+        if (!exactRecording || pf.parsed.untitled || (pf.alternateFolder && !alternateVersion.test(recordingKey))) continue;
+        if (superset && pf.parsed.track === null) continue;
+        // Release listings provide bytes, so duration can only be checked for size plausibility.
+        if (tr.durationSec > 15 && pf.file.size > 0) {
+          const ratio = (pf.file.size * 8) / (tr.durationSec * pf.fmt.typicalKbps * 1000);
+          if (ratio < 0.2 || ratio > 3.5) continue;
+        }
+        titleSim = 1;
+      } else if (opts?.allowPartial) {
         // Keep recording qualifiers. The only optional filename prefix is a known artist.
         const exactMatch = exactTrackTitle && (
           pf.exactFileTitle === exactTrackTitle ||
@@ -1011,7 +1048,7 @@ export function matchAlbumReleaseFiles(
         // Track number actively disagrees -> penalize unless title is nearly identical.
         score -= titleSim >= 0.9 ? 0.05 : 0.22;
       }
-      if (album.discCount > 1 && pf.parsed.disc !== null && fileDisc !== tr.disc) {
+      if (!superset && album.discCount > 1 && pf.parsed.disc !== null && fileDisc !== tr.disc) {
         score -= 0.25;
       }
 
@@ -1045,13 +1082,34 @@ export function matchAlbumReleaseFiles(
   // Unique 1-to-1 greedy optimal assignment by highest confidence pair.
   pairs.sort((a, b) => b.score - a.score ||
     (flattened.size ? b.titleSim - a.titleSim || a.sizeDistance - b.sizeDistance : 0));
+  let selected = pairs;
+  if (superset) {
+    // Find the canonical sequence in disc/track order. The first full sequence
+    // uses the main program before duplicate copies on later bonus discs.
+    const comparePosition = (a: number, b: number) =>
+      (parsedFiles[a].parsed.disc ?? 1) - (parsedFiles[b].parsed.disc ?? 1) ||
+      parsedFiles[a].parsed.track! - parsedFiles[b].parsed.track!;
+    const orderedTracks = preparedTracks.map(({ tr }, index) => ({ tr, index }))
+      .sort((a, b) => a.tr.disc - b.tr.disc || a.tr.trackNumber - b.tr.trackNumber);
+    selected = [];
+    for (const { index } of orderedTracks) {
+      const previous = selected[selected.length - 1];
+      const match = pairs.filter((pair) => pair.trackIdx === index &&
+        (!previous || comparePosition(previous.fileIdx, pair.fileIdx) < 0))
+        .sort((a, b) => comparePosition(a.fileIdx, b.fileIdx) || b.score - a.score)[0];
+      if (!match) return emptyFail("larger edition does not contain every canonical recording in order");
+      selected.push(match);
+    }
+  } else if (album.recordingTarget && pairs.length !== 1) {
+    return emptyFail("alternate release does not identify a unique recording");
+  }
   const usedTracks = new Set<number>();
   const usedFiles = new Set<number>();
   const mapping: Record<string, TrackFileMapping> = {};
   let confidenceSum = 0;
   let usedArchiveMember = false;
 
-  for (const p of pairs) {
+  for (const p of selected) {
     if (usedTracks.has(p.trackIdx) || usedFiles.has(p.fileIdx)) continue;
     if (p.score < 0.42) continue;
 
@@ -1098,7 +1156,7 @@ export function matchAlbumReleaseFiles(
   }
 
   const averageConfidence = Math.round((confidenceSum / usedTracks.size) * 100) / 100;
-  const minConf = fullCoverage ? 0.58 : 0.7;
+  const minConf = strictRecording ? 0.5 : fullCoverage ? 0.58 : 0.7;
   if (averageConfidence < minConf) {
     return emptyFail(`low average track mapping confidence (${averageConfidence})`);
   }
@@ -1106,6 +1164,7 @@ export function matchAlbumReleaseFiles(
   return {
     matched: true,
     partial: !fullCoverage,
+    superset,
     isArchive: usedArchiveMember,
     averageConfidence,
     audioFileCount: audioFiles.length,
@@ -1764,6 +1823,12 @@ export class AlbumResolver {
       }
     }
 
+    const retryKey = this.releaseKey(`alb_retry:${albumId}:${item.id}`);
+    const retryAt = this.cache.get<number>(retryKey);
+    if (retryAt && retryAt > this.env.now()) {
+      return this.resolveRecording(item, excluded, Math.max(1, Math.ceil((retryAt - this.env.now()) / 1000)), hostRefused);
+    }
+
     const step = this.stepResolveAlbum(albumId, item, excluded, RESOLVE_STEP_BUDGET_MS, true);
     if (!step.done) {
       return {
@@ -1772,7 +1837,10 @@ export class AlbumResolver {
         sources: [],
       };
     }
-    if (step.inconclusive) return { sources: [], ttlSec: 30 };
+    if (step.inconclusive) {
+      this.cache.set(retryKey, this.env.now() + ALBUM_RETRY_MS, ALBUM_RETRY_MS);
+      return { pending: true, retryInMs: 250, sources: [] };
+    }
 
     const fresh = this.cache.get<CachedAlbumResolution>(this.releaseKey(albumCacheKey(albumId)));
     if (!fresh || fresh.releases.length === 0) {
@@ -1950,15 +2018,53 @@ export class AlbumResolver {
    * slice through the same staged album resolver, and remember the answer per recording so every
    * album holding that song plays it. Without an ISRC the album's answer stands.
    */
+  private knownRecording(item: KindItem, album?: CanonicalAlbum): string | undefined {
+    return recordingOf(String(item.hints?.isrc ?? "")) ||
+      recordingOf(item.recording?.replace(/^isrc:/i, "")) ||
+      recordingOf(String(item.fields?.isrc ?? "")) ||
+      recordingOf(album?.tracks.find((track) => track.id === item.id)?.isrc) ||
+      recordingOf(this.cache.get<string>(`track_isrc:${item.id}`) ?? undefined);
+  }
+
   private resolveRecording(
     item: KindItem,
     excluded: Set<string>,
     emptyTtlSec: number,
     hostRefused: Set<string> = new Set()
   ): KindResolveResponse {
-    const hints = (item.hints || {}) as Record<string, unknown>;
-    const recording = recordingOf(String(hints.isrc || ""));
-    if (!recording) return { sources: [], ttlSec: emptyTtlSec };
+    const startMs = this.env.now();
+    const hints = item.hints || {};
+    const albumId = String(item.parentId || hints.albumId || "");
+    const album = albumId ? this.cache.get<CanonicalAlbum>(`album_v2:${albumId}`) : null;
+    const albumTitle = String(hints.albumTitle || item.fields?.albumTitle || album?.title || "");
+    let recording = this.knownRecording(item, album ?? undefined);
+    if (!recording) {
+      const track = album?.tracks.find((candidate) => candidate.id === item.id);
+      const deezerId = Number(hints.deezerTrackId) || track?.deezerTrackId || parseNumericId(item.id, "tr-");
+      const triedDeezer = `track_isrc_deezer_retry:${item.id}`;
+      const triedMusicBrainz = `track_isrc_mb_retry:${item.id}`;
+      if (deezerId > 0 && !this.cache.get<boolean>(triedDeezer)) {
+        recording = recordingOf(this.catalog.deezerTrackIsrc(deezerId));
+        this.cache.set(triedDeezer, true, ALBUM_RETRY_MS);
+      } else if (!this.cache.get<boolean>(triedMusicBrainz)) {
+        const looked = this.catalog.musicBrainzTrackIsrc({
+          title: item.title,
+          artist: String(hints.trackArtistName || track?.artistName || hints.artistName || item.fields?.artistName || ""),
+          album: albumTitle,
+          durationSec: Number(hints.durationSec || track?.durationSec || item.fields?.duration || 0),
+        });
+        if (looked.status === "busy") return { pending: true, retryInMs: 1200, sources: [] };
+        if (looked.status === "ok") recording = recordingOf(looked.isrc);
+        else {
+          this.cache.set(triedMusicBrainz, true, ALBUM_RETRY_MS);
+          return { sources: [], ttlSec: Math.min(emptyTtlSec, ALBUM_RETRY_MS / 1000) };
+        }
+      } else {
+        return { sources: [], ttlSec: Math.min(emptyTtlSec, ALBUM_RETRY_MS / 1000) };
+      }
+      if (recording) this.cache.set(`track_isrc:${item.id}`, recording.slice("isrc:".length), 30 * 24 * HOUR_MS);
+      return { pending: true, retryInMs: 250, sources: [] };
+    }
     const isrc = recording.slice("isrc:".length);
     const recId = `rec-${isrc}`;
     const done = this.cachedAlbum(recId);
@@ -1976,12 +2082,13 @@ export class AlbumResolver {
     if (!plan) {
       const looked = this.catalog.recordingReleases(isrc);
       if (looked.status === "busy") return { pending: true, retryInMs: 1200, sources: [] };
-      const candidates = looked.status === "ok" ? pickRecordingReleases(looked.releases, String(hints.albumTitle || "")) : [];
+      const candidates = looked.status === "ok" ? pickRecordingReleases(looked.releases, albumTitle) : [];
       if (candidates.length === 0) {
         return { sources: [], ttlSec: emptyTtlSec };
       }
       plan = { candidates, idx: 0 };
       this.cache.set(this.releaseKey(recordingPlanKey(isrc)), plan, ALBUM_CACHE_TTL_MS);
+      if (this.env.now() - startMs >= 900) return { pending: true, retryInMs: 250, sources: [] };
     }
     const cand = plan.candidates[plan.idx];
     const synthId = `${recId}-${plan.idx}`;
@@ -1991,7 +2098,6 @@ export class AlbumResolver {
     this.env.log("info", `resolve-recording: ${recording} "${item.title}" try ${plan.idx + 1}/${plan.candidates.length} "${cand.artistName} - ${cand.title}" (${cand.releaseType})`);
     const step = this.stepResolveAlbum(synthId, item, excluded, RESOLVE_STEP_BUDGET_MS, true);
     if (!step.done) return { pending: true, retryInMs: step.retryInMs ?? 250, sources: [] };
-    if (step.inconclusive) return { sources: [], ttlSec: 30 };
     const fresh = this.cache.get<CachedAlbumResolution>(this.releaseKey(albumCacheKey(synthId)));
     if (fresh && !fresh.negative && fresh.releases.length > 0) {
       this.cache.set(this.releaseKey(albumCacheKey(recId)), fresh, ALBUM_CACHE_TTL_MS);
@@ -1999,12 +2105,12 @@ export class AlbumResolver {
       const sources = this.buildTrackSources(item, releasesForItem(fresh.releases, item.id), excluded);
       if (sources.length > 0) return { sources, ttlSec: 3600 };
     }
-    if (!fresh?.negative) return { sources: [], ttlSec: 30 };
+    plan.incomplete ||= step.inconclusive || !fresh?.negative;
     plan.idx++;
     if (plan.idx >= plan.candidates.length) {
       this.cache.delete(this.releaseKey(recordingPlanKey(isrc)));
-      this.rememberRecordingMiss(recId);
-      return { sources: [], ttlSec: emptyTtlSec };
+      if (!plan.incomplete) this.rememberRecordingMiss(recId);
+      return { sources: [], ttlSec: plan.incomplete ? Math.min(emptyTtlSec, ALBUM_RETRY_MS / 1000) : emptyTtlSec };
     }
     this.cache.set(this.releaseKey(recordingPlanKey(isrc)), plan, ALBUM_CACHE_TTL_MS);
     return { pending: true, retryInMs: 250, sources: [] };
@@ -2032,8 +2138,7 @@ export class AlbumResolver {
     readRecordingMemo = true
   ): KindResolveResponse | null {
     if (hostRefused.size === 0) return null;
-    const hints = (item.hints || {}) as Record<string, unknown>;
-    const recording = readRecordingMemo ? recordingOf(String(hints.isrc || "")) : undefined;
+    const recording = readRecordingMemo ? this.knownRecording(item) : undefined;
     const memo = recording ? this.cachedAlbum(`rec-${recording.slice("isrc:".length)}`) : null;
     const memoReleases = memo && !memo.negative ? releasesForItem(memo.releases, item.id) : [];
     const ownExcluded = new Set(Array.from(excluded).filter((id) => !hostRefused.has(id)));
@@ -2315,7 +2420,7 @@ export class AlbumResolver {
   }
 
   private isSatisfiedAlbumRelease(v: VerifiedAlbumRelease, trackCount: number): boolean {
-    if (v.partial || v.isArchiveFallback || v.isUnconfirmedDebridFallback) return false;
+    if (v.partial || v.superset || v.isArchiveFallback || v.isUnconfirmedDebridFallback) return false;
     if (Object.keys(v.tracks).length < trackCount) return false;
     if (this.settings.qualityPreference === "high_bitrate") {
       return (
@@ -2361,9 +2466,6 @@ export class AlbumResolver {
         // firing a duplicate parallel search or caching a premature negative result.
         return { done: false, verifiedCount: 0, retryInMs: 350 };
       }
-      if (searched.incomplete && searched.ordered.length === 0) {
-        return this.inconclusive(albumId);
-      }
       stage = {
         album,
         preRanked: capFileListProbes(searched.ordered).sort(
@@ -2375,15 +2477,13 @@ export class AlbumResolver {
         debridFallbacks: [],
         excludedSig,
         rawCandidateCount: searched.rawCount,
+        search: searched.progress,
         searchIncomplete: searched.incomplete || !allowUsenetCheck || undefined,
         usenetChecksUsed: 0,
         usenetCheckDisabled: false,
       };
       this.cache.set(this.releaseKey(albumStageKey(albumId)), stage, STAGE_CACHE_TTL_MS);
 
-      if (stage.preRanked.length === 0) {
-        return this.finalizeAlbumResolution(albumId, stage);
-      }
       // If search + debrid_check already spent most of the 5s route budget, pause cleanly
       // and probe release_files on the very next 250ms poll with a fresh 5s deadline.
       if (this.env.now() - startMs >= budgetMs) {
@@ -2391,94 +2491,118 @@ export class AlbumResolver {
       }
     }
 
-    // Probe candidate file lists within remaining step budget.
-    while (stage.nextIdx < stage.preRanked.length) {
-      const { cand, score: preScore } = stage.preRanked[stage.nextIdx];
-      const isPlugin = isPluginCandidate(cand);
-      const isResumed = stage.listed?.ref === candidateRefOf(cand);
-      const fullVerified = stage.verified.filter(
-        (v) =>
-          !v.partial &&
-          !v.isArchiveFallback &&
-          !v.isUnconfirmedDebridFallback &&
-          Object.keys(v.tracks).length >= stage.album.tracks.length
-      );
-      const hasLossless = fullVerified.some((v) => v.qualityTier === "flac" || v.qualityTier === "flac24");
-      if (!isPlugin && fullVerified.length >= MAX_CACHED_RELEASES && hasLossless) {
-        if (this.jumpToPluginCopy(stage)) continue;
-        break;
+    do {
+      if (stage.nextIdx >= stage.preRanked.length && stage.search) {
+        const alreadyListed = [...(stage.previousRefs ?? []), ...stage.preRanked.map(({ cand }) => candidateRefOf(cand))];
+        const searched = this.searchAndRankCandidates(
+          stage.album, new Set([...excluded, ...alreadyListed]), startMs, budgetMs, stage.search,
+        );
+        if (searched.deferredInFlight) return { done: false, verifiedCount: 0, retryInMs: 350 };
+        stage.previousRefs = alreadyListed;
+        stage.preRanked = capFileListProbes(searched.ordered);
+        stage.nextIdx = 0;
+        stage.rawCandidateCount = (stage.rawCandidateCount ?? 0) + searched.rawCount;
+        stage.searchIncomplete ||= searched.incomplete;
+        stage.search = searched.progress;
+        this.cache.set(this.releaseKey(albumStageKey(albumId)), stage, STAGE_CACHE_TTL_MS);
+        if (this.env.now() - startMs >= budgetMs) return { done: false, verifiedCount: 0 };
       }
-      // Always allow at least 1 probe on a fresh continuation call; stop before blowing budget.
-      if (!isResumed && stage.nextIdx > 0 && this.env.now() - startMs >= budgetMs) {
-        if (this.hasFullVerifiedRelease(stage)) {
-          // We already have a full verified match — return it immediately rather than waiting!
+
+      // Probe candidate file lists within remaining step budget.
+      while (stage.nextIdx < stage.preRanked.length) {
+        const { cand, score: preScore } = stage.preRanked[stage.nextIdx];
+        const isPlugin = isPluginCandidate(cand);
+        const isResumed = stage.listed?.ref === candidateRefOf(cand);
+        const fullVerified = stage.verified.filter(
+          (v) =>
+            !v.partial && !v.superset &&
+            !v.isArchiveFallback &&
+            !v.isUnconfirmedDebridFallback &&
+            Object.keys(v.tracks).length >= stage.album.tracks.length
+        );
+        const hasLossless = fullVerified.some((v) => v.qualityTier === "flac" || v.qualityTier === "flac24");
+        if (!isPlugin && fullVerified.length >= MAX_CACHED_RELEASES && hasLossless) {
+          if (this.jumpToPluginCopy(stage)) continue;
           break;
         }
-        this.cache.set(this.releaseKey(albumStageKey(albumId)), stage, STAGE_CACHE_TTL_MS);
-        return { done: false, verifiedCount: 0 };
-      }
-
-      const isFallbackProbe = isPlugin && this.hasFullOrdinaryRelease(stage);
-      if (isFallbackProbe && stage.pluginProbed) break;
-      // Usenet release_files fetches an NZB over HTTP (1-3s), and unconfirmed Debrid probes
-      // (Real-Debrid / AllDebrid / Debrid-Link) may invoke acquireOn (~0.5-1.5s); yield
-      // cleanly if we already consumed part of the 5s route budget.
-      if (!isResumed && isUsenetCandidate(cand) && this.env.now() - startMs >= 900) {
-        if (this.hasFullVerifiedRelease(stage)) break;
-        this.cache.set(this.releaseKey(albumStageKey(albumId)), stage, STAGE_CACHE_TTL_MS);
-        return { done: false, verifiedCount: 0 };
-      }
-      if (!isPlugin && !isUsenetCandidate(cand) && !cand.cached && this.env.now() - startMs >= 1500) {
-        if (this.hasFullVerifiedRelease(stage)) break;
-        this.cache.set(this.releaseKey(albumStageKey(albumId)), stage, STAGE_CACHE_TTL_MS);
-        return { done: false, verifiedCount: 0 };
-      }
-      if (isFallbackProbe) {
-        // A slow optional listing can abort the route. Persist the verified copies
-        // first so a continuation on another worker can answer without probing again.
-        if (this.env.now() - startMs >= 1500) {
+        // Always allow at least 1 probe on a fresh continuation call; stop before blowing budget.
+        if (!isResumed && stage.nextIdx > 0 && this.env.now() - startMs >= budgetMs) {
+          if (this.hasFullVerifiedRelease(stage)) {
+            // We already have a full verified match — return it immediately rather than waiting!
+            break;
+          }
           this.cache.set(this.releaseKey(albumStageKey(albumId)), stage, STAGE_CACHE_TTL_MS);
-          return { done: false, verifiedCount: stage.verified.length };
+          return { done: false, verifiedCount: 0 };
         }
-        stage.pluginProbed = true;
-        this.cache.set(this.releaseKey(albumStageKey(albumId)), stage, STAGE_CACHE_TTL_MS);
-      }
-      stage.nextIdx++;
-      if (this.probeSingleCandidate(stage, cand, preScore, allowUsenetCheck, startMs)) {
-        // Its usenet_check did not fit this slice: it runs first in the next one.
-        if (this.hasFullVerifiedRelease(stage)) break;
-        this.cache.set(this.releaseKey(albumStageKey(albumId)), stage, STAGE_CACHE_TTL_MS);
-        return { done: false, verifiedCount: 0 };
+
+        const isFallbackProbe = isPlugin && this.hasFullOrdinaryRelease(stage);
+        if (isFallbackProbe && stage.pluginProbed) break;
+        // Usenet release_files fetches an NZB over HTTP (1-3s), and unconfirmed Debrid probes
+        // (Real-Debrid / AllDebrid / Debrid-Link) may invoke acquireOn (~0.5-1.5s); yield
+        // cleanly if we already consumed part of the 5s route budget.
+        if (!isResumed && isUsenetCandidate(cand) && this.env.now() - startMs >= 900) {
+          if (this.hasFullVerifiedRelease(stage)) break;
+          this.cache.set(this.releaseKey(albumStageKey(albumId)), stage, STAGE_CACHE_TTL_MS);
+          return { done: false, verifiedCount: 0 };
+        }
+        if (!isPlugin && !isUsenetCandidate(cand) && !cand.cached && this.env.now() - startMs >= 1500) {
+          if (this.hasFullVerifiedRelease(stage)) break;
+          this.cache.set(this.releaseKey(albumStageKey(albumId)), stage, STAGE_CACHE_TTL_MS);
+          return { done: false, verifiedCount: 0 };
+        }
+        if (isFallbackProbe) {
+          // A slow optional listing can abort the route. Persist the verified copies
+          // first so a continuation on another worker can answer without probing again.
+          if (this.env.now() - startMs >= 1500) {
+            this.cache.set(this.releaseKey(albumStageKey(albumId)), stage, STAGE_CACHE_TTL_MS);
+            return { done: false, verifiedCount: stage.verified.length };
+          }
+          stage.pluginProbed = true;
+          this.cache.set(this.releaseKey(albumStageKey(albumId)), stage, STAGE_CACHE_TTL_MS);
+        }
+        stage.nextIdx++;
+        if (this.probeSingleCandidate(stage, cand, preScore, allowUsenetCheck, startMs)) {
+          // Its usenet_check did not fit this slice: it runs first in the next one.
+          if (this.hasFullVerifiedRelease(stage)) break;
+          this.cache.set(this.releaseKey(albumStageKey(albumId)), stage, STAGE_CACHE_TTL_MS);
+          return { done: false, verifiedCount: 0 };
+        }
+
+        // Fast-finish as soon as we have a FULL-coverage verified release matching quality preference
+        // (or any full-coverage verified release when no lossless candidates remain to probe).
+        // Once a full match is verified, avoid redundant provider probes.
+        const hasFullVerified = this.hasFullVerifiedRelease(stage);
+        const hasRemainingLossless =
+          hasFullVerified &&
+          stage.preRanked
+            .slice(stage.nextIdx)
+            .some((x) =>
+              (isPlugin || !isPluginCandidate(x.cand)) &&
+              classifyReleaseQuality(x.cand.title || "", undefined, this.settings.qualityPreference).lossless
+            );
+        if (
+          (stage.verified.some((v) => this.isSatisfiedAlbumRelease(v, stage.album.tracks.length)) ||
+            (hasFullVerified && !hasRemainingLossless)) &&
+          !this.jumpToPluginCopy(stage)
+        ) {
+          break;
+        }
       }
 
-      // Fast-finish as soon as we have a FULL-coverage verified release matching quality preference
-      // (or any full-coverage verified release when no lossless candidates remain to probe).
-      // Once a full match is verified, avoid redundant provider probes.
-      const hasFullVerified = this.hasFullVerifiedRelease(stage);
-      const hasRemainingLossless =
-        hasFullVerified &&
-        stage.preRanked
-          .slice(stage.nextIdx)
-          .some((x) =>
-            (isPlugin || !isPluginCandidate(x.cand)) &&
-            classifyReleaseQuality(x.cand.title || "", undefined, this.settings.qualityPreference).lossless
-          );
-      if (
-        (stage.verified.some((v) => this.isSatisfiedAlbumRelease(v, stage.album.tracks.length)) ||
-          (hasFullVerified && !hasRemainingLossless)) &&
-        !this.jumpToPluginCopy(stage)
-      ) {
-        break;
-      }
-    }
 
-    return this.finalizeAlbumResolution(albumId, stage);
+      if (!stage.search || this.hasFullVerifiedRelease(stage) || this.searchRefusedInCall) break;
+      if (this.env.now() - startMs >= 900) {
+        this.cache.set(this.releaseKey(albumStageKey(albumId)), stage, STAGE_CACHE_TTL_MS);
+        return { done: false, verifiedCount: stage.verified.length };
+      }
+    } while (true);
+    return this.finalizeAlbumResolution(albumId, stage, allowUsenetCheck);
   }
 
   private hasFullVerifiedRelease(stage: ResolveStage): boolean {
     return stage.verified.some(
       (v) =>
-        !v.partial &&
+        !v.partial && !v.superset &&
         !v.isArchiveFallback &&
         !v.isUnconfirmedDebridFallback &&
         Object.keys(v.tracks).length >= stage.album.tracks.length
@@ -2489,7 +2613,7 @@ export class AlbumResolver {
     return stage.verified.some(
       (release) =>
         release.sourceKind !== "plugin" &&
-        !release.partial &&
+        !release.partial && !release.superset &&
         Object.keys(release.tracks).length >= stage.album.tracks.length
     );
   }
@@ -2524,9 +2648,10 @@ export class AlbumResolver {
     return { done: true, verifiedCount: 0, inconclusive: true };
   }
 
-  private finalizeAlbumResolution(albumId: string, stage: ResolveStage): { done: boolean; verifiedCount: number; retryInMs?: number; inconclusive?: boolean } {
+  private finalizeAlbumResolution(albumId: string, stage: ResolveStage, interactive: boolean): { done: boolean; verifiedCount: number; retryInMs?: number; inconclusive?: boolean } {
     stage.verified.sort((a, b) =>
       Number(Boolean(a.partial)) - Number(Boolean(b.partial)) ||
+      Number(Boolean(a.superset)) - Number(Boolean(b.superset)) ||
       this.releasePriority(a.sourceKind) - this.releasePriority(b.sourceKind) ||
       b.score - a.score
     );
@@ -2547,7 +2672,8 @@ export class AlbumResolver {
     if (finalReleases.length === 0 && stage.searchIncomplete) {
       // Nothing playable among what the indexers had answered so far: no verdict yet.
       this.cache.delete(this.releaseKey(albumStageKey(albumId)));
-      return this.inconclusive(albumId);
+      if (this.searchRefusedInCall) return { done: false, verifiedCount: 0, retryInMs: REFUSED_RETRY_MS };
+      return interactive ? { done: true, verifiedCount: 0, inconclusive: true } : this.inconclusive(albumId);
     }
 
     const now = this.env.now();
@@ -2631,12 +2757,14 @@ export class AlbumResolver {
     album: CanonicalAlbum,
     excluded: Set<string>,
     startMs: number,
-    budgetMs: number
+    budgetMs: number,
+    progress?: AlbumSearchProgress,
   ): {
     ordered: Array<{ cand: SourceCandidate; score: number }>;
     rawCount: number;
     deferredInFlight: boolean;
     incomplete?: boolean;
+    progress?: AlbumSearchProgress;
   } {
     // Soundtracks and compilations filed under "Various Artists" are released under their title
     // alone (or "VA"), so they are searched by title.
@@ -2684,7 +2812,9 @@ export class AlbumResolver {
     const interactive = budgetMs <= RESOLVE_STEP_BUDGET_MS;
     const byRef = new Map<string, SourceCandidate>();
     const rawCandidates: SourceCandidate[] = [];
-    const emptyQueries = new Set<string>();
+    const emptyQueries = new Set(progress?.emptyQueries);
+    const firstQuery = progress?.nextQuery ?? 0;
+    let nextQuery = firstQuery;
     let hasWellMatched = false;
     let totalRawFromIndexer = 0;
     let incomplete = false;
@@ -2709,37 +2839,22 @@ export class AlbumResolver {
       });
     };
 
-    // Always run query variants strictly sequentially; stop at the first query that yields
-    // a well-matched release, and skip strictly narrower variants after a 0-result broader query.
-    for (let qi = 0; qi < queries.length; qi++) {
-      const { text: q, broader } = queries[qi];
+    // Pause after a promising result to verify its files before querying more spellings.
+    for (; nextQuery < queries.length; nextQuery++) {
+      const { text: q, broader } = queries[nextQuery];
       if (broader && emptyQueries.has(broader)) continue;
       const elapsed = this.env.now() - startMs;
-      if (qi > 0 && interactive) {
-        if (elapsed >= 1400) {
-          if (rawCandidates.length > 0 && rawCandidates.every(isPluginCandidate)) {
-            return { ordered: [], rawCount: totalRawFromIndexer, deferredInFlight: true, incomplete: true };
-          }
-          incomplete = true;
-          break;
-        }
-      }
+      if (nextQuery > firstQuery && interactive && elapsed >= RESOLVE_STEP_BUDGET_MS) break;
       const timeoutMs = interactive
-        ? (qi === 0 ? 2500 : Math.max(800, Math.min(1800, 3200 - elapsed)))
+        ? (nextQuery === firstQuery ? 2500 : Math.max(800, Math.min(1800, 3200 - elapsed)))
         : 5000;
       const res = this.runMemoizedIndexerSearch(
-        album.id,
-        q,
-        this.settings.newznabCategories,
-        timeoutMs,
-        interactive,
-        prioritizeForMemo
+        album.id, q, this.settings.newznabCategories, timeoutMs, interactive, prioritizeForMemo,
       );
       if (res.deferredInFlight) {
-        if (rawCandidates.every(isPluginCandidate)) {
+        if (rawCandidates.length === 0) {
           return { ordered: [], rawCount: totalRawFromIndexer, deferredInFlight: true };
         }
-        incomplete = true;
         break;
       }
       totalRawFromIndexer += res.rawCount;
@@ -2759,12 +2874,19 @@ export class AlbumResolver {
           }
         }
       }
-      if (hasWellMatched) break;
-      if (res.errored || res.refused) break;
+      if (res.errored || res.refused) {
+        nextQuery = queries.length;
+        break;
+      }
+      if (hasWellMatched) {
+        nextQuery++;
+        break;
+      }
     }
+    const continuation = nextQuery < queries.length ? { nextQuery, emptyQueries: [...emptyQueries] } : undefined;
 
     if (rawCandidates.length === 0) {
-      return { ordered: [], rawCount: totalRawFromIndexer, deferredInFlight: false, incomplete };
+      return { ordered: [], rawCount: totalRawFromIndexer, deferredInFlight: false, incomplete, progress: continuation };
     }
 
     // Batch debrid_check for top torrent infoHashes (capped at 25, prioritizing lossless + seeders)
@@ -2861,7 +2983,7 @@ export class AlbumResolver {
       "info",
       `resolve-album: ${album.id} raw=${rawCandidates.length} debridChecked=${hashesToCheck.length} preRanked=${preRanked.length} debrid=${debridRanked.length} usenet=${usenetDedup.length} unconfirmedDebrid=${Math.min(4, unconfirmedDebrid.length)} plugin=${pluginRanked.length}`
     );
-    return { ordered, rawCount: totalRawFromIndexer, deferredInFlight: false, incomplete };
+    return { ordered, rawCount: totalRawFromIndexer, deferredInFlight: false, incomplete, progress: continuation };
   }
 
   /**
@@ -2976,7 +3098,7 @@ export class AlbumResolver {
     const files = listed.files;
     const isCached = listed.cached;
 
-    const needsAlbumFiles = selfTitledNeedsFileMatch(
+    const needsAlbumFiles = Boolean(album.recordingTarget) || selfTitledNeedsFileMatch(
       cand.title || "", normalizeText(album.artistName), normalizeText(coreReleaseTitle(album.title)), album.year
     ) || preScoreAlbumCandidate(cand, album, this.settings.qualityPreference, {
       allowUnconfirmedTorrent: true,
@@ -3066,6 +3188,7 @@ export class AlbumResolver {
         score: Math.round((preScore + coverageBonus + healthBonus + archivePenalty + match.averageConfidence * 40 + match.quality.points * 0.5) * 10) / 10,
         candidate: isUsenet || isPlugin ? cand : { ...cand, cached: true },
         ...(match.partial ? { partial: true } : {}),
+        ...(match.superset ? { superset: true } : {}),
         tracks: match.tracks,
       });
       return false;
@@ -3161,6 +3284,7 @@ export class AlbumResolver {
       (a, b) =>
         isFallback(releases[a]) - isFallback(releases[b]) ||
         isPartial(releases[a]) - isPartial(releases[b]) ||
+        Number(Boolean(releases[a].superset)) - Number(Boolean(releases[b].superset)) ||
         this.releasePriority(releases[a].sourceKind) - this.releasePriority(releases[b].sourceKind),
     );
     for (const i of indexes) {

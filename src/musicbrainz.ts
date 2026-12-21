@@ -1,6 +1,6 @@
 import type { HostEnv } from "./types.ts";
 import { KVCache, DAY_MS, rethrowHostFault } from "./kv.ts";
-import { normalizeText, stripEditionSuffix, textSimilarity } from "./normalize.ts";
+import { normalizeText, recordingTitleKey, stripEditionSuffix, textSimilarity } from "./normalize.ts";
 
 const MB_BASE = "https://musicbrainz.org/ws/2";
 const CAA_BASE = "https://coverartarchive.org";
@@ -126,6 +126,57 @@ export class MusicBrainzClient {
     } catch (err) {
       rethrowHostFault(err);
       return null;
+    }
+  }
+
+  lookupRecordingIsrc(target: { title: string; artist: string; album: string; durationSec: number }):
+    { status: "ok"; isrc: string } | { status: "busy" | "miss" } {
+    const { title, artist, album, durationSec } = target;
+    if (!title || !artist || !album || durationSec <= 0) return { status: "miss" };
+    if (!this.cache.tryAcquireInterval(MB_RATE_BUCKET, 1100)) return { status: "busy" };
+
+    const quote = (value: string) => '"' + value.replace(/["\\]/g, " ").trim() + '"';
+    const query = `recording:${quote(title)} AND artist:${quote(artist)} AND release:${quote(stripEditionSuffix(album))}`;
+    try {
+      const resp = this.env.http.fetch({
+        method: "GET",
+        url: `${MB_BASE}/recording?query=${encodeURIComponent(query)}&fmt=json&limit=25`,
+        headers: { "Accept": "application/json", "User-Agent": MB_USER_AGENT },
+        timeoutMs: 1800,
+      });
+      if (resp.status === 429 || resp.status === 503) {
+        this.cache.setCooldown(MB_RATE_BUCKET, 10_000);
+        return { status: "busy" };
+      }
+      if (resp.status < 200 || resp.status >= 300 || !resp.body) return { status: "miss" };
+      const data = JSON.parse(resp.body) as {
+        count?: number;
+        recordings?: Array<{
+          title?: string;
+          length?: number;
+          disambiguation?: string;
+          video?: boolean;
+          "artist-credit"?: Array<{ name?: string; joinphrase?: string }>;
+          releases?: Array<{ title?: string; status?: string }>;
+          isrcs?: string[];
+        }>;
+      };
+      const albumKey = normalizeText(stripEditionSuffix(album));
+      const titleKey = recordingTitleKey(title);
+      const matching = (data.recordings ?? []).filter((rec) =>
+        !rec.video && rec.title && recordingTitleKey(rec.title) === titleKey &&
+        !/\b(?:live|demo|remix|edit|alternate|acoustic|re-recorded)\b/i.test(rec.disambiguation ?? "") &&
+        Math.abs((rec.length ?? 0) / 1000 - durationSec) <= 3 &&
+        normalizeText(rec["artist-credit"]?.map((credit) => (credit.name ?? "") + (credit.joinphrase ?? "")).join("") ?? "") === normalizeText(artist) &&
+        rec.releases?.some((release) => release.status === "Official" &&
+          normalizeText(stripEditionSuffix(release.title ?? "")) === albumKey),
+      );
+      if (matching.length !== 1 || (data.count ?? 0) > 25) return { status: "miss" };
+      const isrc = matching[0].isrcs?.find((code) => /^[A-Z]{2}[A-Z0-9]{3}\d{7}$/.test(code));
+      return isrc ? { status: "ok", isrc } : { status: "miss" };
+    } catch (err) {
+      rethrowHostFault(err);
+      return { status: "miss" };
     }
   }
 
