@@ -197,7 +197,7 @@ interface SearchQueryMemo {
   incomplete?: boolean;
 }
 
-/** How many times one album's or concert's inconclusive search is tried again in a few minutes. */
+/** How many times an inconclusive concert search is retried in a few minutes. */
 const MAX_INCONCLUSIVE_SEARCHES = 8;
 const INCONCLUSIVE_WINDOW_MS = 3 * 60 * 1000;
 /** An answer some indexers did not finish is reused only briefly. */
@@ -982,6 +982,11 @@ export function matchAlbumReleaseFiles(
 
   // Compute pairwise match scores between every canonical track and every audio file.
   const strictRecording = superset || Boolean(album.recordingTarget);
+  const labeledAlternate = /[[(]\s*(?:live|demo|rehearsal|acoustic|remix)\b|\b(?:live|demo|rehearsal)\s+(?:recordings?|versions?|takes?)\b/i;
+  if (superset && album.releaseType !== "live" && labeledAlternate.test(releaseTitle) &&
+      !labeledAlternate.test(album.title) && !/\b(?:deluxe|anniversary|expanded|bonus)\b/i.test(releaseTitle)) {
+    return emptyFail("larger edition is labeled as a different recording");
+  }
   const alternateVersion = /\b(?:live|demo|rehearsal|outtake|acoustic|remix|alternate take|radio edit)\b/i;
   type Pair = { trackIdx: number; fileIdx: number; score: number; titleSim: number; sizeDistance: number };
   const pairs: Pair[] = [];
@@ -1005,6 +1010,7 @@ export function matchAlbumReleaseFiles(
       if (!exactRecording && alternateVersion.test(pf.recordingKey) && !alternateVersion.test(recordingKey)) continue;
       if (strictRecording) {
         if (!exactRecording || pf.parsed.untitled || (pf.alternateFolder && !alternateVersion.test(recordingKey))) continue;
+        if (pref === "lossless_only" && !pf.fmt.lossless) continue;
         if (superset && pf.parsed.track === null) continue;
         // Release listings provide bytes, so duration can only be checked for size plausibility.
         if (tr.durationSec > 15 && pf.file.size > 0) {
@@ -1169,7 +1175,10 @@ export function matchAlbumReleaseFiles(
     averageConfidence,
     audioFileCount: audioFiles.length,
     tracks: mapping,
-    quality,
+    quality: strictRecording
+      ? classifyReleaseQuality(releaseTitle, selected.filter((pair) => usedFiles.has(pair.fileIdx))
+        .map((pair) => parsedFiles[pair.fileIdx].file), pref)
+      : quality,
   };
 }
 
@@ -2596,7 +2605,7 @@ export class AlbumResolver {
         return { done: false, verifiedCount: stage.verified.length };
       }
     } while (true);
-    return this.finalizeAlbumResolution(albumId, stage, allowUsenetCheck);
+    return this.finalizeAlbumResolution(albumId, stage);
   }
 
   private hasFullVerifiedRelease(stage: ResolveStage): boolean {
@@ -2648,7 +2657,7 @@ export class AlbumResolver {
     return { done: true, verifiedCount: 0, inconclusive: true };
   }
 
-  private finalizeAlbumResolution(albumId: string, stage: ResolveStage, interactive: boolean): { done: boolean; verifiedCount: number; retryInMs?: number; inconclusive?: boolean } {
+  private finalizeAlbumResolution(albumId: string, stage: ResolveStage): { done: boolean; verifiedCount: number; retryInMs?: number; inconclusive?: boolean } {
     stage.verified.sort((a, b) =>
       Number(Boolean(a.partial)) - Number(Boolean(b.partial)) ||
       Number(Boolean(a.superset)) - Number(Boolean(b.superset)) ||
@@ -2673,7 +2682,7 @@ export class AlbumResolver {
       // Nothing playable among what the indexers had answered so far: no verdict yet.
       this.cache.delete(this.releaseKey(albumStageKey(albumId)));
       if (this.searchRefusedInCall) return { done: false, verifiedCount: 0, retryInMs: REFUSED_RETRY_MS };
-      return interactive ? { done: true, verifiedCount: 0, inconclusive: true } : this.inconclusive(albumId);
+      return { done: true, verifiedCount: 0, inconclusive: true };
     }
 
     const now = this.env.now();
