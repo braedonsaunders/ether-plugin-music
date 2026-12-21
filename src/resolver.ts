@@ -987,7 +987,7 @@ export function matchAlbumReleaseFiles(
       !labeledAlternate.test(album.title) && !/\b(?:deluxe|anniversary|expanded|bonus)\b/i.test(releaseTitle)) {
     return emptyFail("larger edition is labeled as a different recording");
   }
-  const alternateVersion = /\b(?:live|demo|rehearsal|outtake|acoustic|remix|alternate take|radio edit)\b/i;
+  const alternateVersion = /\b(?:live (?:at|in|from)|demo (?:version|take)|alternate take|radio edit)\b|\b(?:live|demo|rehearsal|outtake|acoustic|remix)$/i;
   type Pair = { trackIdx: number; fileIdx: number; score: number; titleSim: number; sizeDistance: number };
   const pairs: Pair[] = [];
 
@@ -1009,7 +1009,8 @@ export function matchAlbumReleaseFiles(
         (pf.recordingKey === recordingKey || pf.recordingKey === `${artist} ${recordingKey}`);
       if (!exactRecording && alternateVersion.test(pf.recordingKey) && !alternateVersion.test(recordingKey)) continue;
       if (strictRecording) {
-        if (!exactRecording || pf.parsed.untitled || (pf.alternateFolder && !alternateVersion.test(recordingKey))) continue;
+        if (!exactRecording || pf.parsed.untitled) continue;
+        if (pf.alternateFolder && album.releaseType !== "live" && !alternateVersion.test(recordingKey)) continue;
         if (pref === "lossless_only" && !pf.fmt.lossless) continue;
         if (superset && pf.parsed.track === null) continue;
         // Release listings provide bytes, so duration can only be checked for size plausibility.
