@@ -3381,6 +3381,41 @@ test("Usenet checks another candidate while the first candidate's vault availabi
   assert.equal(host.calls.filter((q) => q.kind === "indexer_search").length, 1);
 });
 
+test("reaching the Usenet listing cap while an indexer is still answering leaves the album inconclusive", () => {
+  const album = sampleDiscoveryAlbum();
+  const candidates = Array.from({ length: 5 }, (_, index) => ({
+    title: `Daft Punk - Discovery (2001) [FLAC] copy ${index}`,
+    nzbUrl: `https://indexer.test/copy-${index}.nzb`,
+  }));
+  const host = makeFakeHost({
+    onResolve: (q) => {
+      if (q.kind === "indexer_search" || q.kind === "indexer_search_results") {
+        return { done: false, searchId: "pending", candidates };
+      }
+      return { candidates: [] };
+    },
+  });
+  const cache = new KVCache(host.env);
+  cache.set(`album_v2:${album.id}`, album, 60_000);
+  const settings = {
+    qualityPreference: "flac_preferred" as const,
+    newznabCategories: "3000,3010,3040",
+    videoQualityPreference: "uhd_preferred" as const,
+    concertNewznabCategories: "2000",
+    curatedSize: "standard" as const,
+    enrichMusicBrainz: false,
+    releaseSources: ["usenet"] as const,
+  };
+  const resolver = new AlbumResolver(host.env, cache,
+    new MusicCatalog(host.env, cache, new DeezerClient(host.env, cache), new MusicBrainzClient(host.env, cache), settings), settings);
+  const item = trackItemFor(album, 0);
+  assert.equal(resolver.resolve({ item }).pending, true);
+  assert.equal(resolver.resolve({ item }).pending, true, "file cap takes the short retry path");
+  assert.equal(host.calls.filter((q) => q.kind === "release_files").length, 5);
+  assert.equal([...host.kvMap.keys()].some((key) => key.endsWith(albumCacheKey(album.id))), false);
+  assert.equal(host.calls.some((q) => q.kind === "indexer_search_cancel"), false);
+});
+
 test("cache-only detail and incomplete search results never delay another track's first Play", () => {
   const album = sampleDiscoveryAlbum();
   const answered = { indexerId: "live", status: "answered", ms: 200 };

@@ -2744,8 +2744,10 @@ export class AlbumResolver {
     if (this.searchRefusedInCall && !progress.checking.length) {
       return this.finalizeAlbumResolution(albumId, stage);
     }
-    if (!progress.checking.length && (probed.size >= MAX_USENET_PROBES ||
-        (!pending.size && progress.nextQuery === queries.length && !progress.ready.length))) {
+    const searchDrained = !pending.size && progress.nextQuery === queries.length && !progress.ready.length;
+    if (!progress.checking.length && (probed.size >= MAX_USENET_PROBES || searchDrained)) {
+      // A per-play check limit cannot turn unfinished searches into an album miss.
+      stage.searchIncomplete ||= !searchDrained;
       return this.finalizeAlbumResolution(albumId, stage);
     }
     this.cache.set(this.releaseKey(albumStageKey(albumId)), stage, STAGE_CACHE_TTL_MS);
