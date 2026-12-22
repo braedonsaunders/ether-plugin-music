@@ -3258,6 +3258,7 @@ test("a failed name match allows the next query, and exact files rank above a ve
     title: `Daft Punk - Discovery (2001) [FLAC] ${id}`, nzbUrl: `https://indexer.test/${id}.nzb`,
   }));
   const host = makeFakeHost({ onResolve: (q) => {
+    if (q.kind === "indexers") return { candidates: [], indexers: [{ kind: "newznab" }, { kind: "torznab" }] };
     if (q.kind === "indexer_search") return {
       candidates: q.query?.endsWith("2001") ? [releases[0], releases[2]] : releases.slice(0, 2),
       indexers: [{ status: "answered" }],
@@ -3274,16 +3275,18 @@ test("a failed name match allows the next query, and exact files rank above a ve
   const response = resolveUntilAnswered(resolver, trackItemFor(album, 0));
   assert.equal(response.sources[0]?.release?.candidate?.nzbUrl, releases[2].nzbUrl);
   assert.equal(response.sources[1]?.release?.candidate?.nzbUrl, releases[1].nzbUrl);
+  assert.equal(host.calls.some((q) => q.stream), false, "mixed indexers retain the configured source ordering");
   assert.deepEqual(host.calls.filter((q) => q.kind === "release_files").map((q) => q.candidate?.nzbUrl),
     releases.map((release) => release.nzbUrl));
 });
 
-test("Usenet starts a ready listing while an indexer search is still running and tries the next spelling beside it", () => {
+test("with the default release order and Usenet indexers, checks start beside the next spelling", () => {
   const album = { ...sampleDiscoveryAlbum(), artistName: "AC/DC" };
   const slow = { title: "ACDC - Discovery (2001) [FLAC]", nzbUrl: "https://indexer.test/slow.nzb" };
   const fast = { title: "ACDC - Discovery (2001) [FLAC] Deluxe", nzbUrl: "https://indexer.test/fast.nzb" };
   const host = makeFakeHost({
     onResolve: (q) => {
+      if (q.kind === "indexers") return { candidates: [], indexers: [{ kind: "newznab" }] };
       if (q.kind === "indexer_search") {
         assert.equal(q.stream, true);
         return q.query === "ACDC Discovery"
@@ -3317,7 +3320,6 @@ test("Usenet starts a ready listing while an indexer search is still running and
     concertNewznabCategories: "2000",
     curatedSize: "standard" as const,
     enrichMusicBrainz: false,
-    releaseSources: ["usenet"] as const,
   };
   const makeResolver = () => new AlbumResolver(host.env, cache,
     new MusicCatalog(host.env, cache, new DeezerClient(host.env, cache), new MusicBrainzClient(host.env, cache), settings), settings);

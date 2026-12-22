@@ -2496,7 +2496,7 @@ export class AlbumResolver {
         "info",
         `resolve-album: search ${album.id} "${album.artistName} - ${album.title}" (${album.year}, ${album.tracks.length} tracks)`
       );
-      if (allowUsenetCheck && this.releaseSources.length === 1 && this.releaseSources[0] === "usenet") {
+      if (allowUsenetCheck && this.hasUsenetOnlySearch()) {
         stage = {
           album, preRanked: [], nextIdx: 0, verified: [], archiveFallbacks: [], debridFallbacks: [], excludedSig,
           usenet: { nextQuery: 0, lastSearchAt: 0, searches: [], emptyQueries: [], ready: [], checking: [], probed: [] },
@@ -2646,6 +2646,20 @@ export class AlbumResolver {
       }
     } while (true);
     return this.finalizeAlbumResolution(albumId, stage);
+  }
+
+  private hasUsenetOnlySearch(): boolean {
+    if (!this.releaseSources.includes("usenet")) return false;
+    if (this.releaseSources.length === 1) return true;
+    // The default order includes providers the owner may never have set up.
+    // The host directory lists the active sources without making a search.
+    try {
+      const indexers = this.env.sources.resolve({ kind: "indexers" })?.indexers ?? [];
+      return indexers.length > 0 && indexers.every(({ kind }) => kind === "newznab");
+    } catch (err) {
+      rethrowHostFault(err);
+      return false;
+    }
   }
 
   /**

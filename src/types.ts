@@ -139,7 +139,7 @@ export interface SourceCandidate {
 }
 
 export interface SourceQuery {
-  kind: "indexer_search" | "indexer_search_results" | "indexer_search_cancel" | "debrid_check" | "debrid_acquire" | "release_files" | "usenet_check";
+  kind: "indexers" | "indexer_search" | "indexer_search_results" | "indexer_search_cancel" | "debrid_check" | "debrid_acquire" | "release_files" | "usenet_check";
   query?: string;
   category?: string;
   profile?: string;
@@ -289,7 +289,7 @@ export interface HostEnv {
       /** Indexers still searching in the background (early-returning indexer_search). */
       pending?: Array<{ indexerId?: string; indexer?: string }>;
       /** Per-indexer outcome: answered, pending, timed_out, skipped or error. */
-      indexers?: Array<{ indexerId?: string; indexer?: string; status?: string; results?: number; ms?: number; reason?: string; error?: string }>;
+      indexers?: Array<{ indexerId?: string; indexer?: string; kind?: string; status?: string; results?: number; ms?: number; reason?: string; error?: string }>;
     };
   };
 }
