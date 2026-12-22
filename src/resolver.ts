@@ -2735,7 +2735,11 @@ export class AlbumResolver {
 
     if (stage.verified.length > 0) {
       this.env.log("info", `resolve-album: ${albumId} verified from parallel Usenet work; probes=${probed.size} pending=${progress.checking.length}`);
-      return this.finalizeAlbumResolution(albumId, stage);
+      const result = this.finalizeAlbumResolution(albumId, stage);
+      // An uncollected stream holds a host slot even after its indexers finish.
+      // The winner is already memoized, so a later Play no longer needs these searches.
+      for (const index of pending) this.closeUsenetSearch(albumId, queries[index].text);
+      return result;
     }
     if (this.searchRefusedInCall && !progress.checking.length) {
       return this.finalizeAlbumResolution(albumId, stage);
@@ -2791,6 +2795,21 @@ export class AlbumResolver {
       this.cache.set(key, result, INCOMPLETE_MEMO_TTL_MS);
       return result;
     }
+  }
+
+  private closeUsenetSearch(albumId: string, query: string): void {
+    const key = searchMemoKey(albumId, query);
+    const memo = this.cache.get<SearchQueryMemo>(key, { fresh: true });
+    if (!memo?.searchId) return;
+    try {
+      this.env.sources.resolve({ kind: "indexer_search_cancel", searchId: memo.searchId });
+    } catch {
+      // The host may already have expired the search. A cancellation never
+      // invalidates the verified winner or the partial results we collected.
+    }
+    this.cache.set<SearchQueryMemo>(key, {
+      ...memo, searchId: undefined, status: "done", incomplete: true,
+    }, INCOMPLETE_MEMO_TTL_MS);
   }
 
   private sourceRateLimited(err: unknown): boolean {

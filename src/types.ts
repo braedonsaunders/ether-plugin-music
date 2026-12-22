@@ -139,7 +139,7 @@ export interface SourceCandidate {
 }
 
 export interface SourceQuery {
-  kind: "indexer_search" | "indexer_search_results" | "debrid_check" | "debrid_acquire" | "release_files" | "usenet_check";
+  kind: "indexer_search" | "indexer_search_results" | "indexer_search_cancel" | "debrid_check" | "debrid_acquire" | "release_files" | "usenet_check";
   query?: string;
   category?: string;
   profile?: string;

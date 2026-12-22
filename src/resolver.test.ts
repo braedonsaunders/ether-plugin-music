@@ -3331,6 +3331,9 @@ test("Usenet starts a ready listing while an indexer search is still running and
   assert.equal(result.sources[0]?.release?.fileHint, "01 - One More Time.flac");
   assert.equal(now - started, 500);
   assert.deepEqual(host.calls.filter((q) => q.kind === "indexer_search").map((q) => q.query), ["AC DC Discovery", "ACDC Discovery"]);
+  assert.deepEqual(host.calls.filter((q) => q.kind === "indexer_search_cancel").map((q) => q.searchId), ["primary"]);
+  assert(host.calls.findIndex((q) => q.kind === "indexer_search_cancel") >
+    host.calls.findIndex((q) => q.kind === "usenet_check"), "pending search stays live until a verified copy is ready");
   const before = host.calls.length;
   assert.equal(makeResolver().resolve({ item: trackItemFor(album, 1) }).sources[0]?.release?.fileHint, "02 - Aerodynamic.flac");
   assert.equal(host.calls.length, before, "a second press and sibling tracks use the verified warm mapping");
