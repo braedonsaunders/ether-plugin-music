@@ -3278,6 +3278,106 @@ test("a failed name match allows the next query, and exact files rank above a ve
     releases.map((release) => release.nzbUrl));
 });
 
+test("Usenet starts a ready listing while an indexer search is still running and tries the next spelling beside it", () => {
+  const album = { ...sampleDiscoveryAlbum(), artistName: "AC/DC" };
+  const slow = { title: "ACDC - Discovery (2001) [FLAC]", nzbUrl: "https://indexer.test/slow.nzb" };
+  const fast = { title: "ACDC - Discovery (2001) [FLAC] Deluxe", nzbUrl: "https://indexer.test/fast.nzb" };
+  const host = makeFakeHost({
+    onResolve: (q) => {
+      if (q.kind === "indexer_search") {
+        assert.equal(q.stream, true);
+        return q.query === "ACDC Discovery"
+          ? { done: true, candidates: [fast], indexers: [{ status: "answered" }] }
+          : { done: false, searchId: "primary", candidates: [] };
+      }
+      if (q.kind === "indexer_search_results") {
+        if (now < started + 750) return { done: false, searchId: "primary", candidates: [slow] };
+        return { done: true, candidates: [fast], indexers: [{ status: "answered" }] };
+      }
+      if (q.kind === "release_files") {
+        assert.equal(q.detach, true);
+        if (q.candidate?.nzbUrl === slow.nzbUrl) return { started: true };
+        return { candidates: [{ ...fast, files: [
+          ...album.tracks.map((tr, index) => ({ index, path: `0${index + 1} - ${tr.title}.flac`, size: 30_000_000 })),
+          { index: 4, path: "05 - One More Time (Live).flac", size: 30_000_000 },
+        ] }] };
+      }
+      return { candidates: [{ ...fast, usenetCheck: { available: true, checked: 8, missing: 0 } }] };
+    },
+  });
+  const started = host.env.now();
+  let now = started;
+  host.env.now = () => now;
+  const cache = new KVCache(host.env);
+  cache.set(`album_v2:${album.id}`, album, 60_000);
+  const settings = {
+    qualityPreference: "flac_preferred" as const,
+    newznabCategories: "3000,3010,3040",
+    videoQualityPreference: "uhd_preferred" as const,
+    concertNewznabCategories: "2000",
+    curatedSize: "standard" as const,
+    enrichMusicBrainz: false,
+    releaseSources: ["usenet"] as const,
+  };
+  const makeResolver = () => new AlbumResolver(host.env, cache,
+    new MusicCatalog(host.env, cache, new DeezerClient(host.env, cache), new MusicBrainzClient(host.env, cache), settings), settings);
+  const item = trackItemFor(album, 0);
+  let result = makeResolver().resolve({ item });
+  for (let i = 0; i < 8 && result.pending; i++) {
+    now += result.retryInMs ?? 250;
+    result = makeResolver().resolve({ item });
+  }
+  assert.equal(result.sources[0]?.release?.candidate?.nzbUrl, fast.nzbUrl);
+  assert.equal(result.sources[0]?.release?.fileHint, "01 - One More Time.flac");
+  assert.equal(now - started, 500);
+  assert.deepEqual(host.calls.filter((q) => q.kind === "indexer_search").map((q) => q.query), ["AC DC Discovery", "ACDC Discovery"]);
+  const before = host.calls.length;
+  assert.equal(makeResolver().resolve({ item: trackItemFor(album, 1) }).sources[0]?.release?.fileHint, "02 - Aerodynamic.flac");
+  assert.equal(host.calls.length, before, "a second press and sibling tracks use the verified warm mapping");
+});
+
+test("Usenet checks another candidate while the first candidate's vault availability check is running", () => {
+  const album = { ...sampleDiscoveryAlbum(), title: "Discovery: Deluxe" };
+  const releases = ["slow", "fast"].map((id) => ({
+    title: `Daft Punk - Discovery (2001) [FLAC] ${id}`, nzbUrl: `https://indexer.test/${id}.nzb`,
+  }));
+  const order: string[] = [];
+  const host = makeFakeHost({
+    onResolve: (q) => {
+      if (q.kind === "indexer_search") return { done: true, candidates: releases, indexers: [{ status: "answered" }] };
+      const which = q.candidate?.nzbUrl === releases[0].nzbUrl ? "slow" : "fast";
+      order.push(`${q.kind}/${which}`);
+      if (q.kind === "release_files") return { candidates: [{ ...q.candidate, files:
+        album.tracks.map((tr, index) => ({ index, path: `0${index + 1} - ${tr.title}.flac`, size: 30_000_000 })),
+      }] };
+      if (q.kind === "usenet_check") {
+        assert.equal(q.timeoutMs, 250);
+        return which === "slow" ? { started: true } : { candidates: [
+          { ...q.candidate, usenetCheck: { available: true, missing: 0, checked: 8 } },
+        ] };
+      }
+      return { candidates: [] };
+    },
+  });
+  const cache = new KVCache(host.env);
+  cache.set(`album_v2:${album.id}`, album, 60_000);
+  const settings = {
+    qualityPreference: "flac_preferred" as const,
+    newznabCategories: "3000,3010,3040",
+    videoQualityPreference: "uhd_preferred" as const,
+    concertNewznabCategories: "2000",
+    curatedSize: "standard" as const,
+    enrichMusicBrainz: false,
+    releaseSources: ["usenet"] as const,
+  };
+  const resolver = new AlbumResolver(host.env, cache,
+    new MusicCatalog(host.env, cache, new DeezerClient(host.env, cache), new MusicBrainzClient(host.env, cache), settings), settings);
+  const result = resolver.resolve({ item: trackItemFor(album, 0) });
+  assert.equal(result.sources[0]?.release?.candidate?.nzbUrl, releases[1].nzbUrl);
+  assert.deepEqual(order, ["release_files/slow", "usenet_check/slow", "release_files/fast", "usenet_check/fast"]);
+  assert.equal(host.calls.filter((q) => q.kind === "indexer_search").length, 1);
+});
+
 test("cache-only detail and incomplete search results never delay another track's first Play", () => {
   const album = sampleDiscoveryAlbum();
   const answered = { indexerId: "live", status: "answered", ms: 200 };
