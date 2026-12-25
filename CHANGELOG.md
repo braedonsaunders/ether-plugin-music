@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.4.14
+
+- An album's record label is shown with its details.
+- Search also finds the exact track from an ISRC (for example `GBDUW0000059` or `isrc: GB-DUW-00-00059`) and the exact album from a UPC or EAN barcode, through Deezer.
+- MusicBrainz artist, release group, release and recording links find the matching Deezer artist, album or track, by the release barcode or recording ISRC when MusicBrainz has one and otherwise by exact names.
+- Last.fm artist, album and track links and Discogs artist links find that exact artist, album or track by name; Apple Music, Bandcamp and Discogs release links search their title words.
+- Paste a Deezer artist, album, track or playlist link (with or without a language part such as /en/) or a Music item id into search, and Music finds exactly that item, so Ether adds it to your library and keeps it.
+- Tracks and playlists that were never synced now open by id.
+
 ## 0.4.13
 
 - Play the original album tracks from verified deluxe and reissue releases when the exact edition is unavailable. Bonus files, duplicate tracks, live takes and demos are left out of the studio track list.

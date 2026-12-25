@@ -91,6 +91,158 @@ export function trackExternalId(deezerId: number): string {
   return `tr-${deezerId}`;
 }
 
+/** What a search query names exactly: a Deezer page link or one of this plugin's item ids. */
+export interface MusicReference {
+  level: "artist" | "album" | "track" | "playlist" | "concert";
+  /** The plugin's external id for it (ar-, al-, tr-, pl-, co-). */
+  id: string;
+  /** True for a page link, which is never worth a free-text search as typed. */
+  isLink: boolean;
+}
+
+const DEEZER_LINK =
+  /^(?:https?:\/\/)?(?:www\.|api\.)?deezer\.com\/(?:[a-z]{2}(?:-[a-z]{2})?\/)?(artist|album|track|playlist)\/(\d{1,15})(?:[/?#]\S*)?$/i;
+const OWN_ID = /^(ar|al|tr|pl)-(\d{1,15})$/;
+const OWN_CONCERT_ID = /^co-[a-z0-9][a-z0-9-]{2,120}$/;
+const LEVEL_PREFIX: Record<string, MusicReference["level"]> = {
+  ar: "artist",
+  al: "album",
+  tr: "track",
+  pl: "playlist",
+};
+const PREFIX_OF_LEVEL: Record<string, string> = { artist: "ar", album: "al", track: "tr", playlist: "pl" };
+
+/**
+ * Recognises a Deezer artist, album, track or playlist link (with or without a locale such
+ * as /en/ or /fr-fr/, or the api.deezer.com form) and the plugin's own ar-/al-/tr-/pl-/co- ids.
+ * deezer.page.link short links are not resolved: that needs a network permission Music lacks.
+ */
+export function parseMusicReference(query: string): MusicReference | null {
+  const q = String(query || "").trim().replace(/^<|>$/g, "");
+  if (!q || q.length > 300) return null;
+  const link = DEEZER_LINK.exec(q);
+  if (link) {
+    const level = link[1].toLowerCase() as MusicReference["level"];
+    const n = Number(link[2]);
+    if (!Number.isSafeInteger(n) || n <= 0) return null;
+    return { level, id: `${PREFIX_OF_LEVEL[level]}-${n}`, isLink: true };
+  }
+  const own = OWN_ID.exec(q);
+  if (own) {
+    const n = Number(own[2]);
+    if (!Number.isSafeInteger(n) || n <= 0) return null;
+    return { level: LEVEL_PREFIX[own[1]], id: `${own[1]}-${n}`, isLink: false };
+  }
+  if (OWN_CONCERT_ID.test(q)) return { level: "concert", id: q, isLink: false };
+  return null;
+}
+
+/**
+ * A search query that identifies music some other way than a Deezer id: an ISRC, a UPC/EAN
+ * barcode, a MusicBrainz link, or a page link whose path carries the names (Last.fm,
+ * Apple Music, Bandcamp, Discogs). Music resolves each to Deezer.
+ */
+export type MusicLookup =
+  | { by: "isrc"; code: string; isLink: boolean }
+  | { by: "upc"; code: string; isLink: boolean }
+  | { by: "mbid"; entity: "artist" | "release-group" | "release" | "recording"; mbid: string; isLink: boolean }
+  | { by: "names"; artist: string; album?: string; track?: string; isLink: boolean }
+  | { by: "text"; text: string; isLink: true };
+
+const ISRC_RE = /^[A-Z]{2}[A-Z0-9]{3}\d{2}\d{5}$/;
+const MBID_RE = /[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/;
+
+/** GTIN check digit (UPC-A, EAN-13, GTIN-14). */
+export function isValidGtin(code: string): boolean {
+  if (!/^\d{12,14}$/.test(code)) return false;
+  let sum = 0;
+  for (let i = code.length - 2, w = 3; i >= 0; i--, w = w === 3 ? 1 : 3) sum += (code.charCodeAt(i) - 48) * w;
+  return (10 - (sum % 10)) % 10 === code.charCodeAt(code.length - 1) - 48;
+}
+
+function decodeSafe(s: string): string {
+  try {
+    return decodeURIComponent(s);
+  } catch {
+    return s;
+  }
+}
+
+/** Words from a URL path segment ("Daft+Punk", "abbey-road-remastered"). */
+function pathWords(seg: string | undefined, dashes = true): string {
+  if (!seg) return "";
+  let s = decodeSafe(seg.replace(/\+/g, " "));
+  if (dashes) s = s.replace(/[-_]+/g, " ");
+  return s.replace(/\s+/g, " ").trim();
+}
+
+export function parseMusicLookup(query: string): MusicLookup | null {
+  const q = String(query || "").trim().replace(/^<|>$/g, "");
+  if (!q || q.length > 400) return null;
+
+  const pref = /^(isrc|upc|ean|barcode)\s*:\s*(\S+)$/i.exec(q);
+  if (pref) {
+    const kind = pref[1].toLowerCase();
+    const value = pref[2].replace(/-/g, "").toUpperCase();
+    if (kind === "isrc") return ISRC_RE.test(value) ? { by: "isrc", code: value, isLink: false } : null;
+    return /^\d{12,14}$/.test(value) ? { by: "upc", code: value, isLink: false } : null;
+  }
+  const compact = q.replace(/-/g, "").toUpperCase();
+  if (ISRC_RE.test(compact) && /^[A-Z]{2}-?[A-Z0-9]{3}-?\d{2}-?\d{5}$/i.test(q)) {
+    return { by: "isrc", code: compact, isLink: false };
+  }
+  if (/^\d{12,14}$/.test(q) && isValidGtin(q)) return { by: "upc", code: q, isLink: false };
+
+  const link = /^(?:https?:\/\/)?((?:[a-z0-9-]+\.)+[a-z]{2,})(\/[^?#\s]*)?(?:\?([^#\s]*))?(?:#\S*)?$/i.exec(q);
+  if (!link || !(link[2] || /^https?:\/\//i.test(q))) return null;
+  const host = link[1].toLowerCase().replace(/^(?:www|m|beta)\./, "");
+  const segs = (link[2] || "/").split("/").filter(Boolean);
+
+  if (host === "musicbrainz.org") {
+    const entity = (segs[0] || "").toLowerCase();
+    const mbid = MBID_RE.exec((segs[1] || "").toLowerCase())?.[0];
+    if (mbid && (entity === "artist" || entity === "release-group" || entity === "release" || entity === "recording")) {
+      return { by: "mbid", entity, mbid, isLink: true };
+    }
+    return null;
+  }
+
+  // Last.fm keeps the names in the path: /music/<artist>[/<album>|/_/<track>].
+  if (host === "last.fm" || /^last\.fm$|^lastfm\.[a-z.]+$/.test(host)) {
+    const at = segs.findIndex((x) => x.toLowerCase() === "music");
+    if (at < 0 || !segs[at + 1]) return null;
+    const artist = pathWords(segs[at + 1], false);
+    const second = segs[at + 2];
+    if (!artist || artist.startsWith("+")) return null;
+    if (second === "_" && segs[at + 3]) return { by: "names", artist, track: pathWords(segs[at + 3], false), isLink: true };
+    if (second && !second.startsWith("+")) return { by: "names", artist, album: pathWords(second, false), isLink: true };
+    return { by: "names", artist, isLink: true };
+  }
+
+  // Apple Music, Bandcamp and Discogs carry slugs only (no artist for an album or song):
+  // their words are searched as text.
+  if (host === "music.apple.com" || host === "itunes.apple.com") {
+    const at = segs.findIndex((x) => /^(album|artist|song|music-video)$/i.test(x));
+    const words = at >= 0 ? pathWords(segs[at + 1]) : "";
+    return words.length >= 2 && !/^\d+$/.test(words) ? { by: "text", text: words, isLink: true } : null;
+  }
+  if (host.endsWith(".bandcamp.com")) {
+    const at = segs.findIndex((x) => x === "album" || x === "track");
+    const words = at >= 0 ? pathWords(segs[at + 1]) : "";
+    return words.length >= 2 ? { by: "text", text: words, isLink: true } : null;
+  }
+  if (host === "discogs.com") {
+    const at = segs.findIndex((x) => /^(artist|master|release)$/i.test(x));
+    const m = at >= 0 ? /^\d+-(.+)$/.exec(segs[at + 1] || "") : null;
+    const words = m ? pathWords(m[1]) : "";
+    if (!words) return null;
+    return segs[at].toLowerCase() === "artist"
+      ? { by: "names", artist: words, isLink: true }
+      : { by: "text", text: words, isLink: true };
+  }
+  return null;
+}
+
 export function parseNumericId(extId: string, prefix: string): number {
   if (!extId.startsWith(prefix)) return 0;
   const n = Number(extId.slice(prefix.length));
@@ -331,6 +483,7 @@ export class MusicCatalog {
   private dz: DeezerClient;
   private mb: MusicBrainzClient;
   private settings: PluginSettings;
+  private seedPeekOnly = false;
 
   constructor(env: HostEnv, cache: KVCache, dz: DeezerClient, mb: MusicBrainzClient, settings: PluginSettings) {
     this.env = env;
@@ -363,8 +516,12 @@ export class MusicCatalog {
    * Build (or read cached) curated seed plan across global charts, genre charts,
    * editorial picks, iconic classics, and curated video concert artists.
    */
+  private seedKey(): string {
+    return `curated:v4:seed:${this.settings.curatedSize}`;
+  }
+
   getCuratedSeed(forceRefresh = false): CuratedSeedPlan {
-    const key = `curated:v4:seed:${this.settings.curatedSize}`;
+    const key = this.seedKey();
     if (!forceRefresh) {
       const cached = this.cache.get<CuratedSeedPlan>(key);
       if (cached && cached.artists.length > 0) return cached;
@@ -1519,6 +1676,26 @@ export class MusicCatalog {
     const q = String(query || "").trim();
     if (!q) return { items: [] };
 
+    // A Deezer link or an item id names one item: answer with exactly it (and the parents
+    // and tracks it needs, parents first) so Ether stores and keeps it.
+    const ref = parseMusicReference(q);
+    if (ref) {
+      const exact = this.exactItems(ref);
+      if (exact.length > 0) return { items: exact };
+      if (ref.isLink) return { items: [] };
+    }
+    // An ISRC, a barcode, a MusicBrainz link or a link that carries names resolves to the
+    // Deezer item it names; a link with only slug words searches those words.
+    const lookup = parseMusicLookup(q);
+    if (lookup) {
+      if (lookup.by === "text") return this.search(lookup.text, limit);
+      const found = this.lookupItems(lookup);
+      if (found.items.length > 0) return { items: found.items };
+      // Names that match nothing exactly are searched as text.
+      if (found.fallbackText) return this.search(found.fallbackText, limit);
+      if (lookup.isLink) return { items: [] };
+    }
+
     const startMs = this.env.now();
     const elapsed = () => this.env.now() - startMs;
     const deadlineMs = startMs + SEARCH_TOTAL_MS;
@@ -2234,7 +2411,11 @@ export class MusicCatalog {
 
   /** A minimal artist item, or the curated one when the artist is curated. */
   private artistItemFor(deezerId: number, name: string): KindItem {
-    const curated = this.getCuratedSeed(false).artists.find((a) => a.deezerId === deezerId);
+    // A viewer's exact search must not build the whole curated seed on a cold cache.
+    const seed = this.seedPeekOnly
+      ? this.cache.get<CuratedSeedPlan>(this.seedKey())
+      : this.getCuratedSeed(false);
+    const curated = seed?.artists.find((a) => a.deezerId === deezerId);
     if (curated) return this.buildArtistItem(curated);
     const cached = this.dz.getCachedArtist(deezerId);
     return this.buildArtistItem({
@@ -2326,8 +2507,8 @@ export class MusicCatalog {
 
   /** One chart playlist as stored items: its tracks (with their albums and artists) first,
    * then the playlist itself listing them as members. */
-  private playlistItems(id: number): KindItem[] {
-    const playlist = this.dz.getPlaylist(id, 4000);
+  private playlistItems(id: number, timeoutMs = 4000): KindItem[] {
+    const playlist = this.dz.getPlaylist(id, timeoutMs);
     if (!playlist || playlist.tracks.length === 0) return [];
     const out: KindItem[] = [];
     const members: string[] = [];
@@ -2535,13 +2716,166 @@ export class MusicCatalog {
   }
 
   /**
-   * GET /ether/v1/kinds/music/items/:id
-   * Directly fetches any artist, album, or track item by external ID.
+   * The items a search for one exact reference returns, parents before children: an artist;
+   * an album with its artist and tracks; a track with its artist and album (the track right
+   * after its album, then the album's other tracks); a playlist with its tracks, their albums
+   * and artists, and the playlist last. Empty when Deezer does not know the id.
    */
-  getItem(externalId: string): KindItem | null {
+  exactItems(ref: MusicReference): KindItem[] {
+    this.seedPeekOnly = true;
+    try {
+      if (ref.level === "artist" || ref.level === "concert") {
+        const item = this.getItem(ref.id, 1500);
+        return item ? [item] : [];
+      }
+      if (ref.level === "album") {
+        const canonical = this.loadCanonicalAlbum(parseNumericId(ref.id, "al-"), { allowMusicBrainz: false, timeoutMs: 1500 });
+        if (!canonical) return [];
+        return [
+          this.artistItemFor(canonical.deezerArtistId, canonical.artistName),
+          this.buildAlbumItem(canonical),
+          ...this.buildTrackItems(canonical),
+        ];
+      }
+      if (ref.level === "track") {
+        return this.trackWithContext(parseNumericId(ref.id, "tr-"), 1500);
+      }
+      return this.playlistItems(parseNumericId(ref.id, "pl-"), 2500);
+    } catch (err) {
+      rethrowHostFault(err);
+      if (err instanceof RateLimitError) return [];
+      throw err;
+    } finally {
+      this.seedPeekOnly = false;
+    }
+  }
+
+  /**
+   * Resolves an ISRC, a barcode, a MusicBrainz id or artist/album/track names to the one
+   * Deezer artist, album or track it names, as exactItems returns it. One MusicBrainz request
+   * at most, then one to three Deezer requests, each bounded.
+   */
+  lookupItems(lookup: Exclude<MusicLookup, { by: "text" }>): { items: KindItem[]; fallbackText?: string } {
+    try {
+      switch (lookup.by) {
+        case "isrc": {
+          const tr = this.dz.getTrackByIsrc(lookup.code, 1500);
+          return { items: tr ? this.exactItems({ level: "track", id: trackExternalId(tr.id), isLink: false }) : [] };
+        }
+        case "upc":
+          return { items: this.albumByUpc(lookup.code) };
+        case "names":
+          return {
+            items: this.itemsByNames(lookup.artist, lookup.album, lookup.track),
+            fallbackText: [lookup.artist, lookup.album || lookup.track || ""].join(" ").trim(),
+          };
+        case "mbid": {
+          const res = this.mb.lookupEntity(lookup.entity, lookup.mbid, 1500);
+          if (res.status !== "ok") return { items: [] };
+          const e = res.value;
+          const fallbackText = [e.artistName || "", e.name].join(" ").trim();
+          if (e.entity === "artist") return { items: this.itemsByNames(e.name), fallbackText };
+          if (e.entity === "recording") {
+            for (const isrc of e.isrcs || []) {
+              const tr = this.dz.getTrackByIsrc(isrc, 1200);
+              if (tr) return { items: this.exactItems({ level: "track", id: trackExternalId(tr.id), isLink: false }) };
+            }
+            return { items: e.artistName ? this.itemsByNames(e.artistName, undefined, e.name) : [], fallbackText };
+          }
+          if (e.entity === "release" && e.barcode) {
+            const byUpc = this.albumByUpc(e.barcode);
+            if (byUpc.length > 0) return { items: byUpc };
+          }
+          return { items: e.artistName ? this.itemsByNames(e.artistName, e.name) : [], fallbackText };
+        }
+      }
+    } catch (err) {
+      rethrowHostFault(err);
+      if (err instanceof RateLimitError) return { items: [] };
+      throw err;
+    }
+    return { items: [] };
+  }
+
+  private albumByUpc(code: string): KindItem[] {
+    const id = this.dz.getAlbumIdByUpc(code, 1500);
+    return id ? this.exactItems({ level: "album", id: `al-${id}`, isLink: false }) : [];
+  }
+
+  /**
+   * The Deezer artist, album or track whose names match exactly (ignoring case, accents and
+   * edition suffixes such as "(Remastered)"), using Deezer's artist:/album:/track: search.
+   */
+  private itemsByNames(artist: string, album?: string, track?: string): KindItem[] {
+    const same = (a: string, b: string) => normalizeText(a) === normalizeText(b);
+    const esc = (s: string) => s.replace(/["\\]/g, " ").trim();
+    // Deezer applies the artist: filter itself, and may name the artist in another script
+    // (e.g. Arabic) depending on where the request comes from; prefer candidates whose artist
+    // name matches, else trust the filter.
+    const byArtist = <T extends { artist?: { name?: string } }>(hits: T[]): T[] => {
+      const named = hits.filter((h) => h.artist?.name && same(h.artist.name, artist));
+      return named.length > 0 ? named : hits;
+    };
+    // Exact title first, then the title without an edition suffix, then a near match.
+    const pickTitle = <T extends { title?: string }>(hits: T[], want: string, prefer?: (h: T) => boolean): T | undefined => {
+      const tiers = [
+        hits.filter((h) => same(h.title || "", want)),
+        hits.filter((h) => same(stripEditionSuffix(h.title || ""), stripEditionSuffix(want))),
+        hits.filter((h) => textSimilarity(h.title || "", want) >= 0.85),
+      ];
+      for (const tier of tiers) {
+        if (tier.length === 0) continue;
+        return (prefer && tier.find(prefer)) || tier[0];
+      }
+      return undefined;
+    };
+    if (track) {
+      const hits = this.dz.searchTracks(`artist:"${esc(artist)}" track:"${esc(track)}"`, 10, 1500).filter((t) => t?.id);
+      const hit = pickTitle(byArtist(hits), track);
+      return hit ? this.exactItems({ level: "track", id: trackExternalId(hit.id), isLink: false }) : [];
+    }
+    if (album) {
+      const hits = this.dz.searchAlbums(`artist:"${esc(artist)}" album:"${esc(album)}"`, 10, 1500).filter((a) => a?.id);
+      const hit = pickTitle(byArtist(hits), album, (a) => classifyReleaseType(a.record_type, a.title) === "album");
+      return hit ? this.exactItems({ level: "album", id: `al-${hit.id}`, isLink: false }) : [];
+    }
+    const hits = this.dz.searchArtists(artist, 8, 1500).filter((a) => a?.id && a.name && same(a.name, artist));
+    hits.sort((a, b) => (b.nb_fan || 0) - (a.nb_fan || 0));
+    return hits[0] ? this.exactItems({ level: "artist", id: artistExternalId(hits[0].id), isLink: false }) : [];
+  }
+
+  /** A track as stored items: its artist, its album, the track, then the album's other tracks.
+   * Falls back to the album and track as Deezer's track record describes them. */
+  private trackWithContext(trackId: number, timeoutMs: number): KindItem[] {
+    const tr = this.dz.getTrack(trackId, timeoutMs);
+    if (!tr || !tr.album?.id || !tr.artist?.id) return [];
+    const extId = trackExternalId(tr.id);
+    const canonical = this.loadCanonicalAlbum(tr.album.id, { allowMusicBrainz: false, timeoutMs });
+    if (canonical) {
+      const tracks = this.buildTrackItems(canonical);
+      const hit = tracks.find((t) => t.id === extId);
+      if (hit) {
+        return [
+          this.artistItemFor(canonical.deezerArtistId, canonical.artistName),
+          this.buildAlbumItem(canonical),
+          hit,
+          ...tracks.filter((t) => t !== hit),
+        ];
+      }
+    }
+    const out: KindItem[] = [];
+    this.playlistTrackItems(tr, new Set<number>(), new Set<number>(), out);
+    return out;
+  }
+
+  /**
+   * GET /ether/v1/kinds/music/items/:id
+   * Directly fetches any artist, album, track, playlist, or concert item by external ID.
+   */
+  getItem(externalId: string, timeoutMs = 4000): KindItem | null {
     const arId = parseNumericId(externalId, "ar-");
     if (arId) {
-      const ar = this.dz.getArtist(arId);
+      const ar = this.dz.getArtist(arId, timeoutMs);
       if (!ar) return null;
       return this.buildArtistItem({
         deezerId: ar.id,
@@ -2566,6 +2900,16 @@ export class MusicCatalog {
     if (alId) {
       const canonical = this.loadCanonicalAlbum(alId, { allowMusicBrainz: true });
       return canonical ? this.buildAlbumItem(canonical) : null;
+    }
+
+    const trId = parseNumericId(externalId, "tr-");
+    if (trId) {
+      return this.trackWithContext(trId, timeoutMs).find((it) => it.id === externalId) || null;
+    }
+
+    const plId = parseNumericId(externalId, "pl-");
+    if (plId) {
+      return this.playlistItems(plId, timeoutMs).find((it) => it.id === externalId) || null;
     }
 
     if (externalId.startsWith("co-")) {
