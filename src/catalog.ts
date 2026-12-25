@@ -795,6 +795,14 @@ export class MusicCatalog {
     return this.mb.lookupRecordingReleases(isrc);
   }
 
+  deezerTrackIsrc(trackId: number): string | undefined {
+    return this.dz.getTrack(trackId)?.isrc;
+  }
+
+  musicBrainzTrackIsrc(target: Parameters<MusicBrainzClient["lookupRecordingIsrc"]>[0]) {
+    return this.mb.lookupRecordingIsrc(target);
+  }
+
   loadCanonicalAlbum(
     deezerAlbumId: number,
     extra: {
