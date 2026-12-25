@@ -754,7 +754,8 @@
               "key": "label",
               "type": "string",
               "label": "Label",
-              "indexed": true
+              "indexed": true,
+              "fact": true
             },
             {
               "key": "country",
