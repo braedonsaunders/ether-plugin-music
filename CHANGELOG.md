@@ -2,7 +2,7 @@
 
 ## 0.4.14
 
-- Start playback as soon as a complete album is verified on Usenet-only setups. File listings and availability checks can run while slower indexers finish.
+- On Usenet-only setups, file listings and availability checks can run while indexers are still answering.
 - Keep looking for bonus tracks when only the standard edition has arrived. Skip duplicate posts and release unused searches when playback is ready or the check limit is reached.
 
 ## 0.4.13

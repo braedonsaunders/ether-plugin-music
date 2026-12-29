@@ -3403,12 +3403,31 @@ function streamedAlbum(album: CanonicalAlbum, answer: HostEnv["sources"]["resolv
   return { ...host, play: (index: number) => resolverFor(album, () => ({ candidates: [] }), host).resolve({ item: trackItemFor(album, index) }) };
 }
 
+test("play milestones report the last search response and the source choice once", () => {
+  const host = streamedAlbum(sampleDiscoveryAlbum(), () => ({ done: true, searchId: "ended",
+    candidates: [{ title: "Daft Punk Discovery FLAC", nzbUrl: "https://test/full" }] }));
+  const lines: string[] = [];
+  host.env.log = (_, message) => { if (typeof message === "string" && message.startsWith("music-play ")) lines.push(message); };
+  let now = host.env.now();
+  host.env.now = () => now;
+  const resolve = host.env.sources.resolve;
+  host.env.sources.resolve = q => {
+    if (q.kind === "release_files") now += 200;
+    return resolve(q);
+  };
+  assert.ok(host.play(0).sources.length);
+  assert.equal(lines.length, 1);
+  assert.ok(lines[0].endsWith(`searchEndMs=${now - 200} choiceEndMs=${now}`), lines[0]);
+  assert.deepEqual(host.calls.filter(q => q.kind === "indexer_search_cancel").map(q => q.searchId), ["ended"]);
+});
+
 test("streamed partial edition waits for the complete bonus disc", () => {
   const album = anniversaryAlbum();
   const title = "Amy Winehouse - Back To Black (2006) [FLAC]";
   const host = streamedAlbum(album, q => q.kind === "indexer_search"
-    ? { done: false, searchId: "live", candidates: [{ title, nzbUrl: "https://test/partial" }] }
-    : { done: true, candidates: [{ title: title + " Anniversary", nzbUrl: "https://test/full" }] });
+    ? { done: false, searchId: "live", candidates: [{ title, size: 300000000, nzbUrl: "https://test/partial" }] }
+    : { done: true, candidates: [...Array.from({ length: 27 }, (_, i) =>
+      ({ title, size: 300000000, nzbUrl: "https://test/partial" + i })), { title, size: 600000000, nzbUrl: "https://test/full" }] });
   assert.equal(host.play(15).pending, true);
   assert.equal(host.kvMap.has(albumCacheKey(album.id)), false);
   assert.equal(host.play(15).sources[0]?.release?.candidate?.nzbUrl, "https://test/full");
@@ -3427,16 +3446,38 @@ test("streamed partial edition alone has only a short cache lifetime", () => {
   assert.equal(entry?.expiresAt, host.env.now() + 30_000);
 });
 
+test("partial cache from a mixed search or an older install allows a new edition", () => {
+  const album = anniversaryAlbum();
+  let full = false;
+  const host = streamedAlbum(album, () => ({ indexers: [{ status: "answered" }], candidates: [{
+    title: "Amy Winehouse - Back To Black (2006) [FLAC]", nzbUrl: full ? "https://test/full" : "https://test/partial",
+  }] }));
+  const resolve = host.env.sources.resolve;
+  host.env.sources.resolve = q => q.kind === "indexers" ? { indexers: [] } : resolve(q);
+  let result = host.play(0);
+  for (let i = 0; i < 6 && result.pending; i++) result = host.play(0);
+  const cache = new KVCache(host.env);
+  const entry = cache.get<CachedAlbumResolution>(albumCacheKey(album.id))!;
+  assert.equal(entry.releases[0].partial, true);
+  assert.equal(entry.expiresAt - entry.resolvedAt, 30000);
+  cache.set(albumCacheKey(album.id), { ...entry, expiresAt: entry.resolvedAt + 86400000 }, 86400000);
+  full = true;
+  host.env.now = () => entry.resolvedAt + 31000;
+  result = host.play(15);
+  for (let i = 0; i < 6 && result.pending; i++) result = host.play(15);
+  assert.equal(result.sources[0]?.release?.candidate?.nzbUrl, "https://test/full");
+});
+
 test("streamed refusal releases the other spelling's slot", () => {
   const host = streamedAlbum({ ...sampleDiscoveryAlbum(), artistName: "AC/DC" }, q =>
-    q.query === "ACDC Discovery" ? { candidates: [], indexers: [{ status: "skipped" }] }
+    q.query === "ACDC Discovery" ? { done: true, searchId: "skipped", candidates: [], indexers: [{ status: "skipped" }] }
       : { done: false, searchId: "live", candidates: [] });
   let now = host.env.now();
   host.env.now = () => now;
   host.play(0);
   now += 500;
   host.play(0);
-  assert.deepEqual(host.calls.filter(q => q.kind === "indexer_search_cancel").map(q => q.searchId), ["live"]);
+  assert.deepEqual(host.calls.filter(q => q.kind === "indexer_search_cancel").map(q => q.searchId).sort(), ["live", "skipped"]);
 });
 
 test("streamed reposts across polls leave space for another release", () => {
