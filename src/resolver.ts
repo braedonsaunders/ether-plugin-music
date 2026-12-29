@@ -341,7 +341,7 @@ interface AlbumSearchProgress {
 function editions<T extends { cand: SourceCandidate }>(rows: T[], tried = new Set<string>()): T[] {
   const seen = new Set(tried), first: T[] = [], alternatives: T[] = [];
   for (const row of rows) {
-    const title = normalizeText(row.cand.title || "");
+    const title = isUsenetCandidate(row.cand) ? normalizeText(row.cand.title || "") : "";
     const key = title + "|" + (row.cand.size || 0);
     if (title && seen.has(key)) continue;
     (title && seen.has(title) ? alternatives : first).push(row);
@@ -349,7 +349,6 @@ function editions<T extends { cand: SourceCandidate }>(rows: T[], tried = new Se
   }
   return first.concat(alternatives);
 }
-
 interface ResolveStage {
   searchedAt?: number;
   album: CanonicalAlbum;
@@ -1847,6 +1846,8 @@ export class AlbumResolver {
     const albumId = String(item.parentId || hints.albumId || "");
     if (!albumId) return { sources: [] };
 
+    const ttl = (record: CachedAlbumResolution, seconds: number) => record.releases.every(r => r.partial)
+      ? Math.max(1, Math.ceil((record.resolvedAt + ALBUM_RETRY_MS - this.env.now()) / 1000)) : seconds;
     const cached = this.cachedAlbum(albumId);
     if (cached) {
       if (cached.negative) {
@@ -1854,7 +1855,7 @@ export class AlbumResolver {
       }
       const sources = this.buildTrackSources(item, cached.releases, excluded);
       if (sources.length > 0) {
-        return { sources: this.withSecondSource(sources, cached.releases), ttlSec: cached.releases.every(r => r.partial) ? ALBUM_RETRY_MS / 1000 : 3600 };
+        return { sources: this.withSecondSource(sources, cached.releases), ttlSec: ttl(cached, 3600) };
       }
       // If every cached release was excluded on failover, invalidate & re-resolve.
       if (excluded.size > 0) {
@@ -1873,7 +1874,7 @@ export class AlbumResolver {
         this.cache.delete(this.releaseKey(albumStageKey(albumId)));
       } else {
         // The album was found but not this song on it: look for the song on its other releases.
-        return this.resolveRecording(item, excluded, NEGATIVE_RESPONSE_EMPTY_TTL_SEC);
+        return this.resolveRecording(item, excluded, ttl(cached, NEGATIVE_RESPONSE_EMPTY_TTL_SEC));
       }
     }
 
@@ -1905,8 +1906,8 @@ export class AlbumResolver {
       );
     }
     const sources = this.buildTrackSources(item, fresh.releases, excluded);
-    if (sources.length === 0) return this.resolveRecording(item, excluded, NEGATIVE_RESPONSE_EMPTY_TTL_SEC);
-    return { sources: this.withSecondSource(sources, fresh.releases), ttlSec: fresh.releases.every(r => r.partial) ? ALBUM_RETRY_MS / 1000 : 3600 };
+    if (sources.length === 0) return this.resolveRecording(item, excluded, ttl(fresh, NEGATIVE_RESPONSE_EMPTY_TTL_SEC));
+    return { sources: this.withSecondSource(sources, fresh.releases), ttlSec: ttl(fresh, 3600) };
   }
 
   private resolveWebDAV(
@@ -2372,8 +2373,7 @@ export class AlbumResolver {
   }
 
   private usableAlbum(record: CachedAlbumResolution): boolean {
-    if (!record.releases.length || !record.releases.every(r => r.partial) ||
-        this.env.now() - record.resolvedAt < ALBUM_RETRY_MS) return true;
+    if (this.env.now() - record.resolvedAt < ALBUM_RETRY_MS || !record.releases.length || !record.releases.every(r => r.partial)) return true;
     this.forgetPartialSearch(record.albumId);
     return false;
   }
@@ -2449,6 +2449,7 @@ export class AlbumResolver {
         settleMs: interactive ? 300 : 500,
         timeoutMs,
       });
+      this.searchedAt = this.env.now();
       const list = Array.isArray(res?.candidates) ? res.candidates : [];
       const incomplete = searchIncomplete(res);
       const refused = list.length === 0 && searchRefused(res);
@@ -2546,7 +2547,7 @@ export class AlbumResolver {
       }
       stage = {
         album,
-        searchedAt: this.env.now(),
+        searchedAt: this.searchedAt,
         preRanked: capFileListProbes(searched.ordered).sort(
           (a, b) => this.releasePriority(releaseSourceOf(a.cand)) - this.releasePriority(releaseSourceOf(b.cand)),
         ),
@@ -2582,7 +2583,7 @@ export class AlbumResolver {
           stage.album, new Set([...excluded, ...alreadyListed]), startMs, budgetMs, stage.search,
         );
         if (searched.deferredInFlight) return { done: false, verifiedCount: 0, retryInMs: 350 };
-        stage.searchedAt = this.env.now();
+        stage.searchedAt = this.searchedAt ?? stage.searchedAt;
         stage.previousRefs = alreadyListed;
         stage.preRanked = capFileListProbes(searched.ordered);
         stage.nextIdx = 0;
@@ -2719,7 +2720,7 @@ export class AlbumResolver {
     const collect = (index: number) => {
       const query = queries[index].text;
       const result = this.collectUsenetSearch(stage.album, query);
-      stage.searchedAt = this.env.now();
+      stage.searchedAt = this.searchedAt ?? stage.searchedAt;
       if (result.status === "inflight") pending.add(index);
       else if (result.rawCount === 0 && !result.incomplete) progress.emptyQueries.push(query);
       stage.rawCandidateCount = Math.max(stage.rawCandidateCount ?? 0, result.rawCount);
@@ -2828,13 +2829,14 @@ export class AlbumResolver {
           kind: "indexer_search", query, category: this.settings.newznabCategories, stream: true,
           firstResults: true, settleMs: 0,
         });
+      this.searchedAt = this.env.now();
       const all = [...(cached?.candidates ?? []), ...(answer?.candidates ?? [])];
       const unique = [...new Map(all.filter(isUsenetCandidate).map((cand) => [candidateRefOf(cand), cand])).values()];
       const candidates = editions(unique
         .map((cand) => ({ cand, rank: preScoreAlbumCandidate(cand, album, this.settings.qualityPreference) }))
         .sort((a, b) => Number(b.rank.accepted) - Number(a.rank.accepted) || b.rank.score - a.rank.score))
         .slice(0, SEARCH_MEMO_MAX_CANDIDATES).map(({ cand }) => compactCandidateForMemo(cand));
-      if (!existingId && answer?.searchId && answer.done !== false) this.cancelSearch(answer.searchId);
+      if (!existingId && answer?.searchId && answer.done !== false) this.closeUsenetSearch(album.id, query, answer.searchId);
       const searchId = answer?.done === false ? answer.searchId || existingId : undefined;
       const incomplete = !searchId && searchIncomplete(answer);
       const refused = !candidates.length && searchRefused(answer);
@@ -2857,20 +2859,16 @@ export class AlbumResolver {
     }
   }
 
-  private closeUsenetSearch(albumId: string, query: string): void {
+  private closeUsenetSearch(albumId: string, query: string, searchId?: string): void {
     const key = this.usenetMemoKey(albumId, query);
-    const memo = this.cache.get<SearchQueryMemo>(key, { fresh: true });
-    if (!memo?.searchId) return;
-    this.cancelSearch(memo.searchId);
-    this.cache.delete(key);
-  }
-
-  private cancelSearch(searchId: string): void {
+    searchId ??= this.cache.get<SearchQueryMemo>(key, { fresh: true })?.searchId;
+    if (!searchId) return;
     try {
       this.env.sources.resolve({ kind: "indexer_search_cancel", searchId });
     } catch {
       // The host may already have expired the search.
     }
+    this.cache.delete(key);
   }
 
   private sourceRateLimited(err: unknown): boolean {
@@ -3118,12 +3116,13 @@ export class AlbumResolver {
 
     const prioritizeForMemo = (cands: SourceCandidate[]): SourceCandidate[] => {
       if (cands.length <= SEARCH_MEMO_MAX_CANDIDATES) return cands;
-      return [...cands].sort((a, b) => {
+      const ranked = [...cands].sort((a, b) => {
         const pa = preScoreAlbumCandidate(a, album, this.settings.qualityPreference, { allowUnconfirmedTorrent: true });
         const pb = preScoreAlbumCandidate(b, album, this.settings.qualityPreference, { allowUnconfirmedTorrent: true });
         if (pa.accepted !== pb.accepted) return pa.accepted ? -1 : 1;
         return pb.score - pa.score;
       });
+      return editions(ranked.map(cand => ({ cand }))).map(row => row.cand);
     };
 
     // Pause after a promising result to verify its files before querying more spellings.

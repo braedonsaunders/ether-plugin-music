@@ -3461,11 +3461,38 @@ test("partial cache from a mixed search or an older install allows a new edition
   assert.equal(entry.releases[0].partial, true);
   assert.equal(entry.expiresAt - entry.resolvedAt, 30000);
   cache.set(albumCacheKey(album.id), { ...entry, expiresAt: entry.resolvedAt + 86400000 }, 86400000);
+  const bonus = { ...trackItemFor(album, 15), recording: "isrc:XXAAA2600001" };
+  const missing = resolverFor(album, () => ({ candidates: [] }), host).resolve({ item: bonus });
+  assert.equal(missing.ttlSec, 30);
   full = true;
   host.env.now = () => entry.resolvedAt + 31000;
   result = host.play(15);
   for (let i = 0; i < 6 && result.pending; i++) result = host.play(15);
   assert.equal(result.sources[0]?.release?.candidate?.nzbUrl, "https://test/full");
+});
+
+test("mixed memo keeps another size and same-title torrents behind reposts", () => {
+  const album = sampleDiscoveryAlbum();
+  const title = "Daft Punk Discovery FLAC";
+  const small = Array.from({ length: 25 }, (_, i) => ({ title, size: 300000000, nzbUrl: "https://test/" + i }));
+  const large = { title, size: 600000000, nzbUrl: "https://test/full" };
+  const torrent = { title, size: 300000000, infoHash: "d".repeat(40) };
+  const host = streamedAlbum(album, q => q.kind === "indexer_search"
+    ? { candidates: [...small, large, torrent], indexers: [{status:"answered"}] } : { candidates: [] });
+  const resolve = host.env.sources.resolve;
+  let retry = false;
+  host.env.sources.resolve = q => q.kind === "indexers" ? { indexers: [] }
+    : retry && q.kind === "release_files" && q.candidate?.size === 300000000 ? { candidates: [] } : resolve(q);
+  assert.ok(host.play(0).sources.length);
+  const cache = new KVCache(host.env);
+  cache.delete(albumCacheKey(album.id));
+  retry = true;
+  host.calls.length = 0;
+  let result = host.play(1);
+  for (let i = 0; i < 6 && result.pending; i++) result = host.play(1);
+  assert.equal(result.sources[0]?.release?.candidate?.nzbUrl, large.nzbUrl);
+  assert.ok(!host.calls.some(q => q.kind === "indexer_search"));
+  assert.ok(host.calls.some(q => q.kind === "debrid_check" && q.infoHashes?.includes(torrent.infoHash)));
 });
 
 test("streamed refusal releases the other spelling's slot", () => {
