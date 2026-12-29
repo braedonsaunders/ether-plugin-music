@@ -2811,6 +2811,13 @@ export class AlbumResolver {
     return this.releaseKey(searchMemoKey(albumId, query) + ":usenet:" + this.settings.newznabCategories);
   }
 
+  private albumMemoCandidates(album: CanonicalAlbum, candidates: SourceCandidate[]): SourceCandidate[] {
+    return editions(candidates
+      .map(cand => ({ cand, rank: preScoreAlbumCandidate(cand, album, this.settings.qualityPreference, { allowUnconfirmedTorrent: true }) }))
+      .filter(row => row.rank.accepted)
+      .sort((a, b) => b.rank.score - a.rank.score)).map(row => row.cand);
+  }
+
   private collectUsenetSearch(album: CanonicalAlbum, query: string): SearchQueryMemo {
     const key = this.usenetMemoKey(album.id, query);
     const now = this.env.now();
@@ -2832,10 +2839,7 @@ export class AlbumResolver {
       this.searchedAt = this.env.now();
       const all = [...(cached?.candidates ?? []), ...(answer?.candidates ?? [])];
       const unique = [...new Map(all.filter(isUsenetCandidate).map((cand) => [candidateRefOf(cand), cand])).values()];
-      const candidates = editions(unique
-        .map((cand) => ({ cand, rank: preScoreAlbumCandidate(cand, album, this.settings.qualityPreference) }))
-        .sort((a, b) => Number(b.rank.accepted) - Number(a.rank.accepted) || b.rank.score - a.rank.score))
-        .slice(0, SEARCH_MEMO_MAX_CANDIDATES).map(({ cand }) => compactCandidateForMemo(cand));
+      const candidates = this.albumMemoCandidates(album, unique).slice(0, SEARCH_MEMO_MAX_CANDIDATES).map(compactCandidateForMemo);
       if (!existingId && answer?.searchId && answer.done !== false) this.closeUsenetSearch(album.id, query, answer.searchId);
       const searchId = answer?.done === false ? answer.searchId || existingId : undefined;
       const incomplete = !searchId && searchIncomplete(answer);
@@ -3114,16 +3118,7 @@ export class AlbumResolver {
       return pre.accepted && pre.score >= 55 && !pre.reasons.includes("subtitle omitted: check track files");
     };
 
-    const prioritizeForMemo = (cands: SourceCandidate[]): SourceCandidate[] => {
-      if (cands.length <= SEARCH_MEMO_MAX_CANDIDATES) return cands;
-      const ranked = [...cands].sort((a, b) => {
-        const pa = preScoreAlbumCandidate(a, album, this.settings.qualityPreference, { allowUnconfirmedTorrent: true });
-        const pb = preScoreAlbumCandidate(b, album, this.settings.qualityPreference, { allowUnconfirmedTorrent: true });
-        if (pa.accepted !== pb.accepted) return pa.accepted ? -1 : 1;
-        return pb.score - pa.score;
-      });
-      return editions(ranked.map(cand => ({ cand }))).map(row => row.cand);
-    };
+    const prioritizeForMemo = (cands: SourceCandidate[]) => this.albumMemoCandidates(album, cands);
 
     // Pause after a promising result to verify its files before querying more spellings.
     for (; nextQuery < queries.length; nextQuery++) {

@@ -3426,7 +3426,7 @@ test("streamed partial edition waits for the complete bonus disc", () => {
   const title = "Amy Winehouse - Back To Black (2006) [FLAC]";
   const host = streamedAlbum(album, q => q.kind === "indexer_search"
     ? { done: false, searchId: "live", candidates: [{ title, size: 300000000, nzbUrl: "https://test/partial" }] }
-    : { done: true, candidates: [...Array.from({ length: 27 }, (_, i) =>
+    : { done: true, candidates: [...Array.from({ length: 24 }, (_, i) => ({ title: "Wrong Artist - Other Album " + i, nzbUrl: "https://test/reject" + i })), ...Array.from({ length: 27 }, (_, i) =>
       ({ title, size: 300000000, nzbUrl: "https://test/partial" + i })), { title, size: 600000000, nzbUrl: "https://test/full" }] });
   assert.equal(host.play(15).pending, true);
   assert.equal(host.kvMap.has(albumCacheKey(album.id)), false);
@@ -3475,16 +3475,21 @@ test("mixed memo keeps another size and same-title torrents behind reposts", () 
   const album = sampleDiscoveryAlbum();
   const title = "Daft Punk Discovery FLAC";
   const small = Array.from({ length: 25 }, (_, i) => ({ title, size: 300000000, nzbUrl: "https://test/" + i }));
+  const rejects = Array.from({ length: 24 }, (_, i) => ({ title: "Wrong Artist - Other Album " + i, nzbUrl: "https://test/reject" + i }));
   const large = { title, size: 600000000, nzbUrl: "https://test/full" };
   const torrent = { title, size: 300000000, infoHash: "d".repeat(40) };
   const host = streamedAlbum(album, q => q.kind === "indexer_search"
-    ? { candidates: [...small, large, torrent], indexers: [{status:"answered"}] } : { candidates: [] });
+    ? { candidates: [...small, large, torrent, ...rejects], indexers: [{ status: "answered" }] } : { candidates: [] });
   const resolve = host.env.sources.resolve;
   let retry = false;
   host.env.sources.resolve = q => q.kind === "indexers" ? { indexers: [] }
     : retry && q.kind === "release_files" && q.candidate?.size === 300000000 ? { candidates: [] } : resolve(q);
   assert.ok(host.play(0).sources.length);
   const cache = new KVCache(host.env);
+  const memo = cache.get<{ candidates: SourceCandidate[] }>(searchMemoKey(album.id, "Daft Punk Discovery"));
+  assert.ok(memo);
+  assert.ok(memo.candidates.some(c => c.nzbUrl === large.nzbUrl));
+  assert.ok(!memo.candidates.some(c => c.nzbUrl?.includes("reject")));
   cache.delete(albumCacheKey(album.id));
   retry = true;
   host.calls.length = 0;
