@@ -856,7 +856,7 @@ test("stripEditionSuffix strips ordinal anniversary and reissue tags", () => {
   assert.equal(normalizeText("Tool - Ænima"), "tool aenima");
 });
 
-test("matchAlbumReleaseFiles allows standard edition FLAC for expanded Anniversary editions", () => {
+function anniversaryAlbum() {
   const expanded: CanonicalAlbum = {
     id: "al-1122870082",
     deezerAlbumId: 1122870082,
@@ -896,6 +896,11 @@ test("matchAlbumReleaseFiles allows standard edition FLAC for expanded Anniversa
     ],
   };
 
+  return expanded;
+}
+
+test("matchAlbumReleaseFiles allows standard edition FLAC for expanded Anniversary editions", () => {
+  const expanded = anniversaryAlbum();
   const standardFiles = expanded.tracks.slice(0, 10).map((t, i) => ({
     index: i,
     path: `Amy Winehouse - Back To Black/${String(i + 1).padStart(2, "0")} - ${t.title}.flac`,
@@ -3383,6 +3388,91 @@ test("Usenet checks another candidate while the first candidate's vault availabi
   assert.equal(host.calls.filter((q) => q.kind === "indexer_search").length, 1);
 });
 
+function streamedAlbum(album: CanonicalAlbum, answer: HostEnv["sources"]["resolve"]) {
+  const host = makeFakeHost({ onResolve(q) {
+    if (q.kind === "indexers") return { indexers: [{ kind: "newznab" }] };
+    if (q.kind === "usenet_check") return { candidates: [{ ...q.candidate, usenetCheck: { available: true, checked: 8, missing: 0 } }] };
+    if (q.kind !== "release_files") return answer(q);
+    const url = q.candidate?.nzbUrl;
+    if (url?.includes("bad")) return { candidates: [] };
+    const tracks = url?.includes("partial") ? album.tracks.slice(0, 10) : album.tracks;
+    return { candidates: [{ ...q.candidate, files: tracks.map((t, index) => ({
+      index, path: `CD${t.disc}/${String(t.trackNumber).padStart(2, "0")} - ${t.title}.flac`, size: 25_000_000,
+    })) }] };
+  } });
+  return { ...host, play: (index: number) => resolverFor(album, () => ({ candidates: [] }), host).resolve({ item: trackItemFor(album, index) }) };
+}
+
+test("streamed partial edition waits for the complete bonus disc", () => {
+  const album = anniversaryAlbum();
+  const title = "Amy Winehouse - Back To Black (2006) [FLAC]";
+  const host = streamedAlbum(album, q => q.kind === "indexer_search"
+    ? { done: false, searchId: "live", candidates: [{ title, nzbUrl: "https://test/partial" }] }
+    : { done: true, candidates: [{ title: title + " Anniversary", nzbUrl: "https://test/full" }] });
+  assert.equal(host.play(15).pending, true);
+  assert.equal(host.kvMap.has(albumCacheKey(album.id)), false);
+  assert.equal(host.play(15).sources[0]?.release?.candidate?.nzbUrl, "https://test/full");
+});
+
+test("streamed partial edition alone has only a short cache lifetime", () => {
+  const album = anniversaryAlbum();
+  const host = streamedAlbum(album, () => ({ done: true, candidates: [
+    { title: "Amy Winehouse - Back To Black (2006) [FLAC]", nzbUrl: "https://test/partial" },
+  ] }));
+  let result = host.play(0);
+  for (let i = 0; i < 5 && result.pending; i++) result = host.play(0);
+  assert.ok(result.sources.length);
+  const entry = new KVCache(host.env).get<CachedAlbumResolution>(albumCacheKey(album.id));
+  assert.equal(entry?.releases[0]?.partial, true);
+  assert.equal(entry?.expiresAt, host.env.now() + 30_000);
+});
+
+test("streamed refusal releases the other spelling's slot", () => {
+  const host = streamedAlbum({ ...sampleDiscoveryAlbum(), artistName: "AC/DC" }, q =>
+    q.query === "ACDC Discovery" ? { candidates: [], indexers: [{ status: "skipped" }] }
+      : { done: false, searchId: "live", candidates: [] });
+  let now = host.env.now();
+  host.env.now = () => now;
+  host.play(0);
+  now += 500;
+  host.play(0);
+  assert.deepEqual(host.calls.filter(q => q.kind === "indexer_search_cancel").map(q => q.searchId), ["live"]);
+});
+
+test("streamed reposts across polls leave space for another release", () => {
+  const title = "Daft Punk - Discovery (2001) [FLAC]";
+  const copies = Array.from({ length: 5 }, (_, i) => ({ title, nzbUrl: "https://test/bad" + i, size: 400000000 + i }));
+  const host = streamedAlbum(sampleDiscoveryAlbum(), q => q.kind === "indexer_search"
+    ? { done: false, searchId: "live", candidates: copies.slice(0, 3) }
+    : { done: true, candidates: [...copies.slice(3), { title: title + " Deluxe", nzbUrl: "https://test/full" }] });
+  host.play(0);
+  assert.equal(host.play(0).sources[0]?.release?.candidate?.nzbUrl, "https://test/full");
+  assert.equal(host.calls.filter(q => q.kind === "release_files").length, 2);
+});
+
+test("streamed skipped answers allow a fresh Play", () => {
+  let skipped = true;
+  const host = streamedAlbum(sampleDiscoveryAlbum(), () => skipped
+    ? { candidates: [], indexers: [{ status: "answered" }, { status: "skipped" }] }
+    : { candidates: [{ title: "Daft Punk Discovery FLAC", nzbUrl: "https://test/full" }] });
+  host.play(0);
+  skipped = false;
+  assert.equal(host.play(1).sources[0]?.release?.candidate?.nzbUrl, "https://test/full");
+});
+
+test("streamed Usenet answers do not replace mixed source search results", () => {
+  const album = sampleDiscoveryAlbum();
+  const torrent = { infoHash: "a".repeat(40), title: "Daft Punk Discovery FLAC" };
+  const answer = () => ({ candidates: [torrent], indexers: [{ status: "answered" }] });
+  const host = makeFakeHost({ onResolve: answer });
+  resolverFor(album, answer, host, ["usenet"]).resolve({ item: trackItemFor(album, 0) });
+  assert.equal(host.kvMap.has(searchMemoKey(album.id, "Daft Punk Discovery")), false);
+  host.calls.length = 0;
+  resolverFor(album, answer, host).resolve({ item: trackItemFor(album, 1) });
+  assert.ok(host.calls.some(q => q.kind === "indexer_search" && q.query === "Daft Punk Discovery"));
+  assert.ok(host.calls.some(q => q.kind === "debrid_check" && q.infoHashes?.includes(torrent.infoHash)));
+});
+
 test("reaching the Usenet listing cap while an indexer is still answering leaves the album inconclusive", () => {
   const album = sampleDiscoveryAlbum();
   const candidates = Array.from({ length: 5 }, (_, index) => ({
@@ -3415,7 +3505,7 @@ test("reaching the Usenet listing cap while an indexer is still answering leaves
   assert.equal(resolver.resolve({ item }).pending, true, "file cap takes the short retry path");
   assert.equal(host.calls.filter((q) => q.kind === "release_files").length, 5);
   assert.equal([...host.kvMap.keys()].some((key) => key.endsWith(albumCacheKey(album.id))), false);
-  assert.equal(host.calls.some((q) => q.kind === "indexer_search_cancel"), false);
+  assert.deepEqual(host.calls.filter(q => q.kind === "indexer_search_cancel").map(q => q.searchId), ["pending"]);
 });
 
 test("cache-only detail and incomplete search results never delay another track's first Play", () => {
@@ -3505,11 +3595,13 @@ test("cache-only detail and incomplete search results never delay another track'
 function resolverFor(
   album: CanonicalAlbum,
   onResolve: (q: SourceQuery) => { candidates: SourceCandidate[] },
-  { env } = makeFakeHost({ onResolve })
+  { env } = makeFakeHost({ onResolve }),
+  releaseSources?: readonly "usenet"[],
 ) {
   const cache = new KVCache(env);
   cache.set(`album_v2:${album.id}`, album, 60_000);
   const settings = {
+    releaseSources,
     qualityPreference: "flac_preferred" as const,
     newznabCategories: "3000,3010,3040",
     videoQualityPreference: "uhd_preferred" as const,

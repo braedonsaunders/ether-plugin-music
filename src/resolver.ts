@@ -328,6 +328,7 @@ interface UsenetAlbumProgress {
   ready: Array<{ cand: SourceCandidate; score: number }>;
   checking: Array<{ cand: SourceCandidate; score: number; listing?: ListedCandidate }>;
   probed: string[];
+  probedTitles?: string[];
   healthCalls?: number;
 }
 
@@ -2480,6 +2481,10 @@ export class AlbumResolver {
     const excludedSig = Array.from(excluded).sort().join("|");
     let stage = this.cache.get<ResolveStage>(this.releaseKey(albumStageKey(albumId)));
     if (stage && stage.excludedSig !== excludedSig) {
+      if (stage.usenet) {
+        const queries = this.albumQueries(stage.album);
+        for (const index of stage.usenet.searches) this.closeUsenetSearch(albumId, queries[index].text);
+      }
       stage = null;
     }
 
@@ -2673,6 +2678,9 @@ export class AlbumResolver {
     const progress = stage.usenet!;
     const queries = this.albumQueries(stage.album);
     const probed = new Set(progress.probed);
+    const titles = new Set(progress.probedTitles);
+    // Extra files are harmless when every requested album track is mapped.
+    const complete = () => stage.verified.some(v => !v.partial && Object.keys(v.tracks).length >= stage.album.tracks.length);
     const pending = new Set<number>();
     const seen = new Set([...excluded, ...probed, ...progress.ready.map(({ cand }) => candidateRefOf(cand))]);
 
@@ -2698,8 +2706,11 @@ export class AlbumResolver {
       progress.ready.sort((a, b) => b.score - a.score);
       while (progress.checking.length < USENET_LISTING_CONCURRENCY &&
              probed.size < MAX_USENET_PROBES && progress.ready.length > 0 &&
-             !stage.verified.length && this.env.now() - startMs < RESOLVE_STEP_BUDGET_MS) {
+             !complete() && this.env.now() - startMs < RESOLVE_STEP_BUDGET_MS) {
         const candidate = progress.ready.shift()!;
+        const title = normalizeText(candidate.cand.title || "");
+        if (title && titles.has(title)) continue;
+        if (title) titles.add(title);
         probed.add(candidateRefOf(candidate.cand));
         progress.checking.push(candidate);
       }
@@ -2707,7 +2718,7 @@ export class AlbumResolver {
         const ref = candidateRefOf(candidate.cand);
         if (polled.has(ref) || this.env.now() - startMs >= RESOLVE_STEP_BUDGET_MS ||
             (candidate.listing?.checkAfter ?? 0) > this.env.now() ||
-            stage.verified.some((source) => this.isSatisfiedAlbumRelease(source, stage.album.tracks.length))) {
+            complete()) {
           return true;
         }
         polled.add(ref);
@@ -2727,7 +2738,7 @@ export class AlbumResolver {
     };
     checkReady();
 
-    while (!stage.verified.length && !this.searchRefusedInCall && progress.nextQuery < queries.length &&
+    while (!complete() && !this.searchRefusedInCall && progress.nextQuery < queries.length &&
            pending.size < 2 && probed.size < MAX_USENET_PROBES && this.env.now() - startMs < RESOLVE_STEP_BUDGET_MS) {
       const index = progress.nextQuery;
       const { broader } = queries[index];
@@ -2747,29 +2758,24 @@ export class AlbumResolver {
     progress.searches = [...pending];
     progress.probed = [...probed];
 
-    if (stage.verified.length > 0) {
-      this.env.log("info", `resolve-album: ${albumId} verified from parallel Usenet work; probes=${probed.size} pending=${progress.checking.length}`);
-      const result = this.finalizeAlbumResolution(albumId, stage);
-      // An uncollected stream holds a host slot even after its indexers finish.
-      // The winner is already memoized, so a later Play no longer needs these searches.
-      for (const index of pending) this.closeUsenetSearch(albumId, queries[index].text);
-      return result;
-    }
-    if (this.searchRefusedInCall && !progress.checking.length) {
-      return this.finalizeAlbumResolution(albumId, stage);
-    }
+    progress.probedTitles = [...titles];
     const searchDrained = !pending.size && progress.nextQuery === queries.length && !progress.ready.length;
-    if (!progress.checking.length && (probed.size >= MAX_USENET_PROBES || searchDrained)) {
-      // A per-play check limit cannot turn unfinished searches into an album miss.
+    if (complete() || (!progress.checking.length &&
+        (this.searchRefusedInCall || probed.size >= MAX_USENET_PROBES || searchDrained))) {
       stage.searchIncomplete ||= !searchDrained;
+      for (const index of pending) this.closeUsenetSearch(albumId, queries[index].text);
       return this.finalizeAlbumResolution(albumId, stage);
     }
     this.cache.set(this.releaseKey(albumStageKey(albumId)), stage, STAGE_CACHE_TTL_MS);
     return { done: false, verifiedCount: 0, retryInMs: 250 };
   }
 
+  private usenetMemoKey(albumId: string, query: string): string {
+    return this.releaseKey(searchMemoKey(albumId, query) + ":usenet:" + this.settings.newznabCategories);
+  }
+
   private collectUsenetSearch(album: CanonicalAlbum, query: string): SearchQueryMemo {
-    const key = searchMemoKey(album.id, query);
+    const key = this.usenetMemoKey(album.id, query);
     const now = this.env.now();
     const cached = this.cache.get<SearchQueryMemo>(key, { fresh: true });
     if (cached?.status === "done") return cached;
@@ -2788,9 +2794,17 @@ export class AlbumResolver {
         });
       const all = [...(cached?.candidates ?? []), ...(answer?.candidates ?? [])];
       const unique = [...new Map(all.filter(isUsenetCandidate).map((cand) => [candidateRefOf(cand), cand])).values()];
+      const distinct = new Set<string>();
       const candidates = unique
         .map((cand) => ({ cand, rank: preScoreAlbumCandidate(cand, album, this.settings.qualityPreference) }))
         .sort((a, b) => Number(b.rank.accepted) - Number(a.rank.accepted) || b.rank.score - a.rank.score)
+        .filter(({ cand }) => {
+          if (unique.length <= SEARCH_MEMO_MAX_CANDIDATES) return true;
+          const title = normalizeText(cand.title || "");
+          if (title && distinct.has(title)) return false;
+          distinct.add(title);
+          return true;
+        })
         .slice(0, SEARCH_MEMO_MAX_CANDIDATES).map(({ cand }) => compactCandidateForMemo(cand));
       const searchId = answer?.done === false ? answer.searchId || existingId : undefined;
       const incomplete = !searchId && searchIncomplete(answer);
@@ -2800,32 +2814,30 @@ export class AlbumResolver {
         at, status: searchId ? "inflight" : "done", searchId,
         rawCount: Math.max(all.length, cached?.rawCount ?? 0), candidates, incomplete,
       };
-      if (refused) this.cache.delete(key);
-      else this.cache.set(key, result, searchId || incomplete ? INCOMPLETE_MEMO_TTL_MS : SEARCH_DEDUP_WINDOW_MS);
+      if (!searchId && (incomplete || refused)) this.cache.delete(key);
+      else this.cache.set(key, result, searchId ? INCOMPLETE_MEMO_TTL_MS : SEARCH_DEDUP_WINDOW_MS);
       return result;
     } catch (err) {
       rethrowHostFault(err);
       if (this.sourceRateLimited(err)) this.searchRefusedInCall = true;
       this.env.log("debug", `resolve-album: Usenet search unavailable for ${album.id} (${String(err).slice(0, 110)})`);
       const result: SearchQueryMemo = { at, status: "done", rawCount: cached?.rawCount ?? 0, candidates: cached?.candidates, incomplete: true };
-      this.cache.set(key, result, INCOMPLETE_MEMO_TTL_MS);
+      if (existingId) this.closeUsenetSearch(album.id, query);
+      else this.cache.delete(key);
       return result;
     }
   }
 
   private closeUsenetSearch(albumId: string, query: string): void {
-    const key = searchMemoKey(albumId, query);
+    const key = this.usenetMemoKey(albumId, query);
     const memo = this.cache.get<SearchQueryMemo>(key, { fresh: true });
     if (!memo?.searchId) return;
     try {
       this.env.sources.resolve({ kind: "indexer_search_cancel", searchId: memo.searchId });
     } catch {
-      // The host may already have expired the search. A cancellation never
-      // invalidates the verified winner or the partial results we collected.
+      // The host may already have expired the search.
     }
-    this.cache.set<SearchQueryMemo>(key, {
-      ...memo, searchId: undefined, status: "done", incomplete: true,
-    }, INCOMPLETE_MEMO_TTL_MS);
+    this.cache.delete(key);
   }
 
   private sourceRateLimited(err: unknown): boolean {
@@ -2915,7 +2927,8 @@ export class AlbumResolver {
       (stage.rawCandidateCount || 0) > 0
         ? NEGATIVE_UNMATCHED_CACHE_TTL_MS
         : NEGATIVE_EMPTY_CACHE_TTL_MS;
-    const ttlMs = finalReleases.length > 0 ? ALBUM_CACHE_TTL_MS : negTtlMs;
+    const partialOnly = stage.usenet && finalReleases.every(release => release.partial);
+    const ttlMs = !finalReleases.length ? negTtlMs : partialOnly ? ALBUM_RETRY_MS : ALBUM_CACHE_TTL_MS;
     const record: CachedAlbumResolution = {
       albumId,
       resolvedAt: now,
