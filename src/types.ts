@@ -120,6 +120,7 @@ export interface SourceCandidate {
   infoHash?: string;
   magnet?: string;
   nzbUrl?: string;
+  nzbRef?: string;
   fileIndex?: number;
   title?: string;
   size?: number;
@@ -138,11 +139,15 @@ export interface SourceCandidate {
 }
 
 export interface SourceQuery {
-  kind: "indexer_search" | "debrid_check" | "debrid_acquire" | "release_files" | "usenet_check";
+  kind: "indexers" | "indexer_search" | "indexer_search_results" | "indexer_search_cancel" | "debrid_check" | "debrid_acquire" | "release_files" | "usenet_check";
   query?: string;
   category?: string;
   profile?: string;
   firstResults?: boolean;
+  stream?: boolean;
+  searchId?: string;
+  waitMs?: number;
+  detach?: boolean;
   settleMs?: number;
   timeoutMs?: number;
   minResults?: number;
@@ -279,10 +284,12 @@ export interface HostEnv {
     resolve: (q: SourceQuery) => {
       candidates?: SourceCandidate[];
       done?: boolean;
+      searchId?: string;
+      started?: boolean;
       /** Indexers still searching in the background (early-returning indexer_search). */
       pending?: Array<{ indexerId?: string; indexer?: string }>;
       /** Per-indexer outcome: answered, pending, timed_out, skipped or error. */
-      indexers?: Array<{ indexerId?: string; indexer?: string; status?: string; results?: number; ms?: number; reason?: string; error?: string }>;
+      indexers?: Array<{ indexerId?: string; indexer?: string; kind?: string; status?: string; results?: number; ms?: number; reason?: string; error?: string }>;
     };
   };
 }

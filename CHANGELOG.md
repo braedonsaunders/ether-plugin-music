@@ -1,6 +1,6 @@
 # Changelog
 
-## 0.4.14
+## 0.4.15
 
 - An album's record label is shown with its details.
 - Search also finds the exact track from an ISRC (for example `GBDUW0000059` or `isrc: GB-DUW-00-00059`) and the exact album from a UPC or EAN barcode, through Deezer.
@@ -8,6 +8,11 @@
 - Last.fm artist, album and track links and Discogs artist links find that exact artist, album or track by name; Apple Music, Bandcamp and Discogs release links search their title words.
 - Paste a Deezer artist, album, track or playlist link (with or without a language part such as /en/) or a Music item id into search, and Music finds exactly that item, so Ether adds it to your library and keeps it.
 - Tracks and playlists that were never synced now open by id.
+
+## 0.4.14
+
+- On Usenet-only setups, albums can now start when indexers answer slowly, and Music asks them fewer times.
+- When the first release is bad, or its file list takes unusually long, Music tries another one alongside it or two at a time.
 
 ## 0.4.13
 
