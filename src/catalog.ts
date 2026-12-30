@@ -796,7 +796,7 @@ export class MusicCatalog {
   }
 
   deezerTrackIsrc(trackId: number): string | undefined {
-    return this.dz.getTrack(trackId)?.isrc;
+    return this.dz.getTrack(trackId, 1500)?.isrc;
   }
 
   musicBrainzTrackIsrc(target: Parameters<MusicBrainzClient["lookupRecordingIsrc"]>[0]) {

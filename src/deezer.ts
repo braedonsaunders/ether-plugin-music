@@ -419,14 +419,6 @@ export class DeezerClient {
     return Array.isArray(res?.data) ? res!.data : [];
   }
 
-  /** Exact track detail can carry an ISRC omitted by the album track list. */
-  getTrack(trackId: number, timeoutMs = 1500): DeezerTrack | null {
-    const track = this.getJson<DeezerTrack>(`/track/${trackId}`, `dz:track:${trackId}`, 7 * 24 * HOUR_MS, timeoutMs, {
-      compact: (raw) => ({ id: raw.id, title: raw.title, duration: raw.duration, isrc: raw.isrc }),
-    });
-    return track?.id === trackId ? track : null;
-  }
-
   /** One track by its ISRC (keyless); null when Deezer has none. */
   getTrackByIsrc(isrc: string, timeoutMs = 2500): DeezerTrack | null {
     const code = isrc.trim().toUpperCase();
@@ -456,13 +448,14 @@ export class DeezerClient {
     return 0;
   }
 
-  /** One track by its Deezer id (keyless), with its album and artist ids. */
+  /** One track by its Deezer id (keyless), with its album and artist ids, and the ISRC an album's
+   * track list omits. Earlier versions kept a shorter answer under `dz:track:`. */
   getTrack(trackId: number, timeoutMs = 2500): DeezerTrack | null {
     if (!Number.isInteger(trackId) || trackId <= 0) return null;
-    const res = this.getJson<any>(`/track/${trackId}`, `dz:track:${trackId}`, 7 * 24 * HOUR_MS, timeoutMs, {
+    const res = this.getJson<any>(`/track/${trackId}`, `dz:track:full:${trackId}`, 7 * 24 * HOUR_MS, timeoutMs, {
       compact: (r) => (r && r.id ? slimTrack(r as DeezerTrack, true) : { miss: true }),
     });
-    return res && res.id ? (res as DeezerTrack) : null;
+    return res?.id === trackId ? (res as DeezerTrack) : null;
   }
 
   /** One page of a public playlist's tracks (keyless), for imports. */
