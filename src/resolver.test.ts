@@ -3525,6 +3525,49 @@ test("the next spelling is asked only after the first answered with nothing", ()
   assert.deepEqual(asked, [["AC DC Discovery", 0], ["ACDC Discovery", 750]]);
 });
 
+// Listings answer at the given time after the first Play; releases are ranked in order.
+function timedListings(readyAt: number[], good: number) {
+  const album = sampleDiscoveryAlbum();
+  let now = 0;
+  const listed = new Map<string, number>();
+  const host = makeFakeHost({ onResolve(q) {
+    if (q.kind === "indexers") return { indexers: [{ kind: "newznab" }] };
+    if (q.kind === "indexer_search") return { done: true, indexers: [{ status: "answered" }], candidates: readyAt.map((_, i) =>
+      ({ title: "Daft Punk - Discovery (2001) [FLAC] " + i, size: 400000000 - i * 1000000, nzbUrl: "https://test/" + i })) };
+    if (q.kind === "usenet_check") return { candidates: [{ ...q.candidate, usenetCheck: { available: true, checked: 8, missing: 0 } }] };
+    if (q.kind !== "release_files") return { candidates: [] };
+    const i = Number(q.candidate!.nzbUrl!.split("/").pop());
+    if (!listed.has(String(i))) listed.set(String(i), now - started);
+    if (now - started < readyAt[i]) return { started: true };
+    return { candidates: [{ ...q.candidate, files: i !== good ? [] : album.tracks.map((t, index) =>
+      ({ index, path: `0${index + 1} - ${t.title}.flac`, size: 30_000_000 })) }] };
+  } });
+  const started = now = host.env.now();
+  host.env.now = () => now;
+  const play = () => {
+    const press = () => resolverFor(album, () => ({ candidates: [] }), host).resolve({ item: trackItemFor(album, 0) });
+    let result = press();
+    for (let i = 0; i < 80 && result.pending; i++) {
+      now += 250;
+      result = press();
+    }
+    return result;
+  };
+  return { play, listed };
+}
+
+test("after a bad first release the next two are listed side by side and no more", () => {
+  const { play, listed } = timedListings([1000, 2000, 2000, 2000, 2000], 2);
+  assert.equal(play().sources[0]?.release?.candidate?.nzbUrl, "https://test/2");
+  assert.deepEqual([...listed], [["0", 0], ["1", 1250], ["2", 1250]]);
+});
+
+test("an overdue first listing gets exactly one release beside it", () => {
+  const { play, listed } = timedListings([30000, 8000, 1000, 1000], 1);
+  assert.equal(play().sources[0]?.release?.candidate?.nzbUrl, "https://test/1");
+  assert.deepEqual([...listed], [["0", 0], ["1", 5000]]);
+});
+
 test("streamed reposts across polls leave space for another release", () => {
   const title = "Daft Punk - Discovery (2001) [FLAC]";
   const copies = Array.from({ length: 5 }, (_, i) => ({ title, nzbUrl: "https://test/bad" + i, size: 400000000 + i }));
@@ -3588,7 +3631,7 @@ test("reaching the Usenet listing cap while an indexer is still answering leaves
     new MusicCatalog(host.env, cache, new DeezerClient(host.env, cache), new MusicBrainzClient(host.env, cache), settings), settings);
   const item = trackItemFor(album, 0);
   assert.equal(resolver.resolve({ item }).pending, true);
-  for (let i = 1; i < 5; i++) assert.equal(resolver.resolve({ item }).pending, true, "file cap takes the short retry path");
+  for (let i = 1; i < 3; i++) assert.equal(resolver.resolve({ item }).pending, true, "file cap takes the short retry path");
   assert.equal(host.calls.filter((q) => q.kind === "release_files").length, 5);
   assert.equal([...host.kvMap.keys()].some((key) => key.endsWith(albumCacheKey(album.id))), false);
   assert.deepEqual(host.calls.filter(q => q.kind === "indexer_search_cancel").map(q => q.searchId), ["pending"]);

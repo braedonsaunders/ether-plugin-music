@@ -2,8 +2,8 @@
 
 ## 0.4.14
 
-- On Usenet-only setups, file listings and availability checks can run while indexers are still answering.
-- Keep looking for bonus tracks when only the standard edition has arrived. Skip duplicate posts and release unused searches when playback is ready or the check limit is reached.
+- On Usenet-only setups, albums can now start when indexers answer slowly, and Music asks them fewer times.
+- When the first release is bad, or its file list takes unusually long, Music tries another one alongside it or two at a time.
 
 ## 0.4.13
 

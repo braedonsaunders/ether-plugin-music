@@ -80,6 +80,8 @@ const MAX_FILE_LIST_PROBES = 8;
 // they never take a slot from the other candidates, and are not cut when many of those exist.
 const MAX_PLUGIN_PROBES = 4;
 const MAX_USENET_PROBES = 5;
+// A first listing still unanswered after this long gets one other release beside it.
+const USENET_SLOW_LISTING_MS = 5_000;
 const USENET_HEALTH_WAIT_MS = 250;
 const USENET_HEALTH_POLL_MS = 750;
 const MAX_USENET_CHECKS_PER_ALBUM = 4;
@@ -323,7 +325,7 @@ interface UsenetAlbumProgress {
   searches: number[];
   emptyQueries: string[];
   ready: Array<{ cand: SourceCandidate; score: number }>;
-  checking: Array<{ cand: SourceCandidate; score: number; listing?: ListedCandidate }>;
+  checking: Array<{ cand: SourceCandidate; score: number; since?: number; listing?: ListedCandidate }>;
   probed: string[];
   probedTitles?: string[];
   healthCalls?: number;
@@ -2733,11 +2735,9 @@ export class AlbumResolver {
 
     for (const index of progress.searches) collect(index);
     const polled = new Set<string>();
-    const checkReady = () => {
+    const startChecks = (size: number) => {
       progress.ready.sort((a, b) => b.score - a.score);
-      // One release at a time: each listing fetches an NZB, so the next one waits
-      // until this one has turned out unusable.
-      while (!progress.checking.length &&
+      while (progress.checking.length < size &&
              probed.size < MAX_USENET_PROBES && progress.ready.length > 0 &&
              !complete() && this.env.now() - startMs < RESOLVE_STEP_BUDGET_MS) {
         progress.ready = editions(progress.ready, titles);
@@ -2747,8 +2747,10 @@ export class AlbumResolver {
         progress.ready.shift();
         if (title) titles.add(title).add(title + "|" + (candidate.cand.size || 0));
         probed.add(candidateRefOf(candidate.cand));
-        progress.checking.push(candidate);
+        progress.checking.push({ ...candidate, since: this.env.now() });
       }
+    };
+    const pollChecks = () => {
       progress.checking = progress.checking.filter((candidate) => {
         const ref = candidateRefOf(candidate.cand);
         if (polled.has(ref) || this.env.now() - startMs >= RESOLVE_STEP_BUDGET_MS ||
@@ -2770,6 +2772,17 @@ export class AlbumResolver {
         };
         return Boolean(waiting);
       });
+    };
+    // Each listing fetches an NZB. The best release goes alone; once it has turned
+    // out unusable the next ones go two at a time.
+    const checkReady = () => {
+      if (!progress.checking.length) startChecks(probed.size ? 2 : 1);
+      pollChecks();
+      const [first] = progress.checking;
+      if (probed.size === 1 && first && !first.listing && this.env.now() - first.since! >= USENET_SLOW_LISTING_MS) {
+        startChecks(2);
+        pollChecks();
+      }
     };
     checkReady();
 
