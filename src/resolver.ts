@@ -80,8 +80,6 @@ const MAX_FILE_LIST_PROBES = 8;
 // they never take a slot from the other candidates, and are not cut when many of those exist.
 const MAX_PLUGIN_PROBES = 4;
 const MAX_USENET_PROBES = 5;
-const USENET_LISTING_CONCURRENCY = 3;
-const USENET_SEARCH_STAGGER_MS = 500;
 const USENET_HEALTH_WAIT_MS = 250;
 const USENET_HEALTH_POLL_MS = 750;
 const MAX_USENET_CHECKS_PER_ALBUM = 4;
@@ -322,7 +320,6 @@ interface AlbumQuery {
 
 interface UsenetAlbumProgress {
   nextQuery: number;
-  lastSearchAt: number;
   searches: number[];
   emptyQueries: string[];
   ready: Array<{ cand: SourceCandidate; score: number }>;
@@ -2535,7 +2532,7 @@ export class AlbumResolver {
       if (allowUsenetCheck && this.hasUsenetOnlySearch()) {
         stage = {
           album, preRanked: [], nextIdx: 0, verified: [], archiveFallbacks: [], debridFallbacks: [], excludedSig,
-          usenet: { nextQuery: 0, lastSearchAt: 0, searches: [], emptyQueries: [], ready: [], checking: [], probed: [] },
+          usenet: { nextQuery: 0, searches: [], emptyQueries: [], ready: [], checking: [], probed: [] },
         };
         return this.stepUsenetAlbum(stage, excluded);
       }
@@ -2738,14 +2735,15 @@ export class AlbumResolver {
     const polled = new Set<string>();
     const checkReady = () => {
       progress.ready.sort((a, b) => b.score - a.score);
-      while (progress.checking.length < USENET_LISTING_CONCURRENCY &&
+      // One release at a time: each listing fetches an NZB, so the next one waits
+      // until this one has turned out unusable.
+      while (!progress.checking.length &&
              probed.size < MAX_USENET_PROBES && progress.ready.length > 0 &&
              !complete() && this.env.now() - startMs < RESOLVE_STEP_BUDGET_MS) {
         progress.ready = editions(progress.ready, titles);
         if (!progress.ready.length) break;
         const candidate = progress.ready[0];
         const title = normalizeText(candidate.cand.title || "");
-        if (titles.has(title) && progress.checking.length) break;
         progress.ready.shift();
         if (title) titles.add(title).add(title + "|" + (candidate.cand.size || 0));
         probed.add(candidateRefOf(candidate.cand));
@@ -2775,20 +2773,14 @@ export class AlbumResolver {
     };
     checkReady();
 
+    // Ask the next spelling only when the last one has answered and left nothing
+    // to try, so an ordinary Play asks each indexer once.
     while (!complete() && !this.searchRefusedInCall && progress.nextQuery < queries.length &&
-           pending.size < 2 && probed.size < MAX_USENET_PROBES && this.env.now() - startMs < RESOLVE_STEP_BUDGET_MS) {
-      const index = progress.nextQuery;
+           !pending.size && !progress.checking.length && !progress.ready.length &&
+           probed.size < MAX_USENET_PROBES && this.env.now() - startMs < RESOLVE_STEP_BUDGET_MS) {
+      const index = progress.nextQuery++;
       const { broader } = queries[index];
-      if (broader && progress.emptyQueries.includes(broader)) {
-        progress.nextQuery++;
-        continue;
-      }
-      const waiting = pending.size > 0 || progress.checking.length > 0;
-      // A second spelling can run beside a slow check. Save more restrictive
-      // year variants for after the broader attempts and their listings finish.
-      if (waiting && (broader || this.env.now() - progress.lastSearchAt < USENET_SEARCH_STAGGER_MS)) break;
-      progress.nextQuery++;
-      progress.lastSearchAt = this.env.now();
+      if (broader && progress.emptyQueries.includes(broader)) continue;
       collect(index);
       checkReady();
     }
