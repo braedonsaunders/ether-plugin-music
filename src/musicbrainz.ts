@@ -31,6 +31,16 @@ export interface MBRecordingRelease {
   trackCount: number;
 }
 
+/** What Music needs from one MusicBrainz entity to find it on Deezer. */
+export interface MBEntity {
+  entity: "artist" | "release-group" | "release" | "recording";
+  /** Artist name, or the title of the release, release group or recording. */
+  name: string;
+  artistName?: string;
+  barcode?: string;
+  isrcs?: string[];
+}
+
 export class MusicBrainzClient {
   private env: HostEnv;
   private cache: KVCache;
@@ -247,6 +257,73 @@ export class MusicBrainzClient {
     } catch (err) {
       rethrowHostFault(err);
       return { status: "miss" };
+    }
+  }
+
+  /**
+   * One artist, release group, release or recording by its MBID: its name or title, its
+   * credited artist, and the barcode (release) or ISRCs (recording) that identify it on
+   * Deezer. Same 1 req/s gate; "busy" means the slot was taken. Cached 30 days (misses 7).
+   */
+  lookupEntity(
+    entity: MBEntity["entity"],
+    mbid: string,
+    timeoutMs = 1500,
+  ): { status: "ok"; value: MBEntity } | { status: "busy" | "miss" } {
+    const id = mbid.trim().toLowerCase();
+    if (!/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/.test(id)) return { status: "miss" };
+    const cacheKey = `mb:ent:${entity}:${id}`;
+    const cached = this.cache.get<MBEntity | { miss: true }>(cacheKey);
+    if (cached !== null) return "miss" in cached ? { status: "miss" } : { status: "ok", value: cached };
+    if (!this.cache.tryAcquireInterval(MB_RATE_BUCKET, 1100)) return { status: "busy" };
+    const inc = entity === "artist" ? "" : entity === "recording" ? "&inc=isrcs+artist-credits" : "&inc=artist-credits";
+    try {
+      const resp = this.env.http.fetch({
+        method: "GET",
+        url: `${MB_BASE}/${entity}/${id}?fmt=json${inc}`,
+        headers: { "Accept": "application/json", "User-Agent": MB_USER_AGENT },
+        timeoutMs,
+      });
+      if (resp.status === 503 || resp.status === 429) {
+        this.cache.setCooldown(MB_RATE_BUCKET, 10_000);
+        return { status: "busy" };
+      }
+      if (resp.status === 404 || resp.status === 400) {
+        this.cache.set(cacheKey, { miss: true }, 7 * DAY_MS);
+        return { status: "miss" };
+      }
+      if (resp.status < 200 || resp.status >= 300 || !resp.body) return { status: "busy" };
+      const data = JSON.parse(resp.body) as {
+        name?: string;
+        title?: string;
+        barcode?: string | null;
+        isrcs?: string[];
+        "artist-credit"?: Array<{ name?: string; joinphrase?: string; artist?: { name?: string } }>;
+      };
+      const name = String((entity === "artist" ? data.name : data.title) || "").trim();
+      if (!name) {
+        this.cache.set(cacheKey, { miss: true }, 7 * DAY_MS);
+        return { status: "miss" };
+      }
+      const credit = (data["artist-credit"] || [])
+        .map((a) => `${a.name || a.artist?.name || ""}${a.joinphrase || ""}`)
+        .join("")
+        .trim();
+      const value: MBEntity = { entity, name };
+      if (credit) value.artistName = credit;
+      const firstCredit = data["artist-credit"]?.[0];
+      if (firstCredit && (data["artist-credit"]?.length || 0) > 1) {
+        // Deezer credits the main artist; search by the first credited name.
+        value.artistName = (firstCredit.name || firstCredit.artist?.name || credit).trim();
+      }
+      const barcode = String(data.barcode || "").replace(/\D/g, "");
+      if (barcode.length >= 12 && barcode.length <= 14) value.barcode = barcode;
+      if (Array.isArray(data.isrcs) && data.isrcs.length > 0) value.isrcs = data.isrcs.slice(0, 3);
+      this.cache.set(cacheKey, value, 30 * DAY_MS);
+      return { status: "ok", value };
+    } catch (err) {
+      rethrowHostFault(err);
+      return { status: "busy" };
     }
   }
 

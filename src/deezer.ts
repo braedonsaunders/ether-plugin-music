@@ -419,14 +419,6 @@ export class DeezerClient {
     return Array.isArray(res?.data) ? res!.data : [];
   }
 
-  /** Exact track detail can carry an ISRC omitted by the album track list. */
-  getTrack(trackId: number, timeoutMs = 1500): DeezerTrack | null {
-    const track = this.getJson<DeezerTrack>(`/track/${trackId}`, `dz:track:${trackId}`, 7 * 24 * HOUR_MS, timeoutMs, {
-      compact: (raw) => ({ id: raw.id, title: raw.title, duration: raw.duration, isrc: raw.isrc }),
-    });
-    return track?.id === trackId ? track : null;
-  }
-
   /** One track by its ISRC (keyless); null when Deezer has none. */
   getTrackByIsrc(isrc: string, timeoutMs = 2500): DeezerTrack | null {
     const code = isrc.trim().toUpperCase();
@@ -435,6 +427,35 @@ export class DeezerClient {
       compact: (r) => (r && r.id ? slimTrack(r as DeezerTrack, true) : { miss: true }),
     });
     return res && res.id ? (res as DeezerTrack) : null;
+  }
+
+  /** The Deezer album id for a UPC/EAN barcode (keyless); 0 when Deezer has none. Deezer
+   * stores barcodes as printed, so a 13-digit EAN with a leading zero is also tried as the
+   * 12-digit UPC-A. */
+  getAlbumIdByUpc(code: string, timeoutMs = 1500): number {
+    const digits = code.replace(/\D/g, "");
+    if (!/^\d{12,14}$/.test(digits)) return 0;
+    const tries = [digits];
+    if (digits.length === 13 && digits.startsWith("0")) tries.push(digits.slice(1));
+    else if (digits.length === 12) tries.push(`0${digits}`);
+    for (const upc of tries) {
+      const res = this.getJson<any>(`/album/upc:${upc}`, `dz:upc:${upc}`, 7 * 24 * HOUR_MS, timeoutMs, {
+        compact: (r) => (r && r.id ? { id: Number(r.id) } : { miss: true }),
+      });
+      const id = Number(res?.id);
+      if (Number.isSafeInteger(id) && id > 0) return id;
+    }
+    return 0;
+  }
+
+  /** One track by its Deezer id (keyless), with its album and artist ids, and the ISRC an album's
+   * track list omits. Earlier versions kept a shorter answer under `dz:track:`. */
+  getTrack(trackId: number, timeoutMs = 2500): DeezerTrack | null {
+    if (!Number.isInteger(trackId) || trackId <= 0) return null;
+    const res = this.getJson<any>(`/track/${trackId}`, `dz:track:full:${trackId}`, 7 * 24 * HOUR_MS, timeoutMs, {
+      compact: (r) => (r && r.id ? slimTrack(r as DeezerTrack, true) : { miss: true }),
+    });
+    return res?.id === trackId ? (res as DeezerTrack) : null;
   }
 
   /** One page of a public playlist's tracks (keyless), for imports. */
