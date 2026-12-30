@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.4.14
+
+- On Usenet-only setups, albums can now start when indexers answer slowly, and Music asks them fewer times.
+- When the first release is bad, or its file list takes unusually long, Music tries another one alongside it or two at a time.
+
 ## 0.4.13
 
 - Play the original album tracks from verified deluxe and reissue releases when the exact edition is unavailable. Bonus files, duplicate tracks, live takes and demos are left out of the studio track list.
